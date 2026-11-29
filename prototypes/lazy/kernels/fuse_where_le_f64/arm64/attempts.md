@@ -19,3 +19,7 @@ The compiled C is a scalar loop on ARM64: clang compiles `islessequal` to `fcmp`
 - **compare:** significantly faster, 1.016x [1.013 – 1.020]
 - **Kept:** yes
 - **Notes:** level up to 65,536 elements; 262,144: 1.07x, 1,048,576: 1.08x, 4,194,304: 1.04x, 16,777,216: 1.01x.
+
+## As it stands
+
+`uv run judge run fuse_where_le_f64 --unlocked`: 1.68x over the compiled `naive.c` across the judge's sizes [1.68 – 1.68]; 4,096: 2.02x, 1,048,576: 1.45x, 16,777,216: 1.23x. Against NumPy's two calls from Python: 4,096: 5.86x, 1,048,576: 2.29x, 16,777,216: 1.81x. With the output 16 bytes behind its input it is level with itself clear of it or ahead (1.07x overall).
