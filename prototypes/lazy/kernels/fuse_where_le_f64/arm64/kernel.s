@@ -23,7 +23,8 @@
 // too. One instruction more than fcmge, on numbers already in registers.
 //
 // Eight elements per iteration, four vectors of two, every load of a block
-// before its store. A remainder of 1 to 7 elements is one more block that
+// before its store. The loads are ldnp, which read the same bytes as ldp; the
+// hint keeps the loop up with memory once the arrays leave the cache. A remainder of 1 to 7 elements is one more block that
 // ends exactly at the end of the arrays and overlaps the block before it,
 // computed from the inputs again: out must not overlap an input then.
 // Fewer than 8 elements are done one at a time, with fcmp, the quiet
@@ -38,12 +39,12 @@ _fuse_where_le_f64:
     dup     v28.2d, v0.d[0]         // s in every lane
     sub     x8, x4, #8              // x8 = elements left after this block
 Lblock:
-    ldp     q0, q1, [x0]            // a
-    ldp     q2, q3, [x0, #32]
-    ldp     q4, q5, [x1]            // b
-    ldp     q6, q7, [x1, #32]
-    ldp     q16, q17, [x2]          // c
-    ldp     q18, q19, [x2, #32]
+    ldnp    q0, q1, [x0]            // a
+    ldnp    q2, q3, [x0, #32]
+    ldnp    q4, q5, [x1]            // b
+    ldnp    q6, q7, [x1, #32]
+    ldnp    q16, q17, [x2]          // c
+    ldnp    q18, q19, [x2, #32]
     fmax    v0.2d, v0.2d, v28.2d    // max(a, s)
     fmax    v1.2d, v1.2d, v28.2d
     fmax    v2.2d, v2.2d, v28.2d
