@@ -1974,7 +1974,8 @@ sum_adjacent_rows(double *to, const char *pa, const char *pb, npy_intp rows, int
     npy_intp row = 0;
     for (; row + 2 <= rows; row += 2) {
         const double *a0 = (const double *)pa, *a1 = (const double *)(pa + sa);
-        const double *b0 = (const double *)pb, *b1 = (const double *)(pb + sb);
+        /* With no second operand these are never read; they are the first's, so no offset is added to NULL. */
+        const double *b0 = pb != NULL ? (const double *)pb : a0, *b1 = pb != NULL ? (const double *)(pb + sb) : a1;
         float64x2_t total = vdupq_n_f64(0.0);
         for (int each = 0; each < width; each += 2) {
             float64x2_t first, second = vdupq_n_f64(0.0);
