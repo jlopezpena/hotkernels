@@ -1932,6 +1932,8 @@ def test_an_expression_too_deep_to_read_whole_is_read_in_pieces(depth: int):
 
 # The machine names of x86-64, where the kernel that selects by a threshold is assembly whose comparison raises no flag.
 X86_64_MACHINES = ("x86_64", "AMD64")
+# The names `platform.machine()` gives ARM64: macOS says arm64 and Linux aarch64.
+ARM64_MACHINES = ("arm64", "aarch64")
 # The row lengths a value for each row is tried beside: every one up to a kernel's block of eight, the longest that is
 # spread over its row, and the shortest that is a run of its own.
 VALUED_WIDTHS = (1, 2, 3, 4, 5, 6, 7, 8, 15, 16)
@@ -2077,7 +2079,7 @@ def test_a_selection_by_a_threshold_takes_nans_and_signed_zeros_as_numpy_does(th
 
 def test_a_selection_by_a_threshold_of_data_with_a_nan_does_not_warn():
     """NumPy's comparison reports nothing for a NaN. Neither does the layer: by a kernel whose comparison raises no
-    flag, on x86-64, and elsewhere at the least by NumPy's calls for a result that raised one."""
+    flag, on x86-64 and ARM64, and elsewhere at the least by NumPy's calls for a result that raised one."""
     colours = arrays(1, (50, 40, 4))[0]
     intensity = numpy.abs(arrays(1, (50, 40, 1))[0])
     colours[::7, ::3, 1] = numpy.nan
@@ -2086,7 +2088,7 @@ def test_a_selection_by_a_threshold_of_data_with_a_nan_does_not_warn():
         expected = overlay(numpy, colours, intensity)
         got = gathered(lambda: overlay(lazy, lazy.asarray(colours), lazy.asarray(intensity)))
     assert same(expected, got)
-    if platform.machine() in X86_64_MACHINES:
+    if platform.machine() in X86_64_MACHINES + ARM64_MACHINES:
         assert fuse.STATS.flagged == 0 and fuse.STATS.calls.get("fuse_where_le_f64") == 1
 
 
