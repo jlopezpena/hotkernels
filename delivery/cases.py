@@ -423,8 +423,8 @@ def argext_cases(name: str) -> Iterator[Case]:
         `x.argmax()` and its spellings with every argument None, on a plain
         array of any size; NumPy's wrapper sends `np.argmax(x, axis=None)`
         to the method. The type slot behind every other spelling takes runs
-        from 128 elements (HK_SLOT_MIN_N in the binding), and NumPy may
-        copy an array into shape before the slot sees it.
+        of any length, and NumPy may copy an array into shape before the
+        slot sees it.
     """
     function, nan_function = getattr(np, name), getattr(np, f"nan{name}")
 
@@ -5601,9 +5601,10 @@ ARGEXT_ROWS_COLS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 16, 17, 33, 100)
 # float32 lanes. A further count per width puts the matrix above the size from
 # which the binding releases the interpreter lock (_any_large_rows).
 ARGEXT_ROWS_ROWS = (1, 3, 4, 5, 9)
-# Shapes of the layouts and spellings sweep: each path, with rows and columns
-# under the type slot's 128 elements, so that a call that must stay with
-# NumPy is not taken by the slot behind it.
+# Shapes of the layouts and spellings sweep: each path of the rows hook. A
+# call the rows hook declines goes to NumPy, which calls the type slot once
+# per row, and the slot takes runs of any length, so those cases expect ANY.
+# Results are compared either way.
 ARGEXT_ROWS_LAYOUT_SHAPES = ((9, 3), (100, 7), (100, 22))
 # Every how many rows the matrix of ties holds a NaN, and the step by which
 # the NaN moves along the columns from one such row to the next.
@@ -5786,16 +5787,16 @@ def _argext_rows_layout_cases(name: str) -> Iterator[Case]:
             for text, call in taking:
                 yield _argext_rows_case(name, f"{text} {dtype} {shape}", matrix, call, expect)
             for text, call in never:
-                yield _argext_rows_case(name, f"{text} {dtype} {shape}", matrix, call, None)
+                yield _argext_rows_case(name, f"{text} {dtype} {shape}", matrix, call, ANY)
             for layout, build, takes in _ARGEXT_ROWS_LAYOUTS:
                 laid_out = partial(_argext_laid_out, build, dtype, rows, cols)
-                layout_expect = expect if takes is True else (ANY if takes == ANY else None)
+                layout_expect = expect if takes is True else ANY
                 for text, call in taking[:2]:
                     yield _argext_rows_case(name, f"{text} {dtype} {shape} layout={layout}", laid_out, call,
                                             layout_expect)
             for text, call in taking[:2]:
                 cube = partial(_argext_cube, dtype, rows, cols)
-                yield _argext_rows_case(name, f"{text} {dtype} {shape} as 3-D", cube, call, None)
+                yield _argext_rows_case(name, f"{text} {dtype} {shape} as 3-D", cube, call, ANY)
     for other in ("i64", "i32", "u8"):
         for text, call in _argext_rows_spellings(name)[0][:2]:
             yield _argext_rows_case(name, f"{text} {other} 9x3", partial(_argext_matrix, other, 9, 3), call, None)

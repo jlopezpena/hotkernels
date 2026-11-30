@@ -95,14 +95,14 @@ The binding's function, the *lane*, takes a call whose operands are exact, conti
 
 ## One call, several hooks
 
-A call passed on by one hook can meet another below it, and the deeper hook makes its own checks. `np.argmax(x[::2])` is strided, so the function hook passes it on; NumPy's `np.argmax` copies the run and calls the type slot, which takes it from 128 elements. `np.clip(x, lo, hi, out=y)` with `y` another array is passed on by the function hook, and by the method hook on `x.clip` that `np.clip` calls; NumPy then runs the `clip` ufunc, whose float32 or float64 loop takes it if `y` does not overlap `x`. `w -= b` on float64 meets the ufunc call hook, which takes it up to 16,384 elements; above that NumPy's `subtract` runs and calls its float64 loop, which on Apple Silicon is the inner-loop hook.
+A call passed on by one hook can meet another below it, and the deeper hook makes its own checks. `np.argmax(x[::2])` is strided, so the function hook passes it on; NumPy's `np.argmax` copies the run and calls the type slot, which takes it at any length. `np.clip(x, lo, hi, out=y)` with `y` another array is passed on by the function hook, and by the method hook on `x.clip` that `np.clip` calls; NumPy then runs the `clip` ufunc, whose float32 or float64 loop takes it if `y` does not overlap `x`. `w -= b` on float64 meets the ufunc call hook, which takes it up to 16,384 elements; above that NumPy's `subtract` runs and calls its float64 loop, which on Apple Silicon is the inner-loop hook.
 
 | You write | Hooks it meets, in order | What serves it when the conditions hold |
 |---|---|---|
 | `np.argmax(x)`, `np.argmin(x)` | Function, then type slot | The `argmax` and `argmin` kernels |
 | `x.argmax()`, `x.argmin()` | Method, then type slot | The same kernels |
 | `np.argmax(m, axis=1)`, `m.argmax(axis=1)`, and `argmin` | Function or method, then type slot once per row | The kernels once per row, or a loop of the binding's for rows under 6 float64 or 9 float32 elements |
-| `np.argmax(x, axis=0)`, `x.argmax(axis=0)` | Function or method, which pass it on, then type slot once per column | The same kernels, on columns of 128 elements or more |
+| `np.argmax(x, axis=0)`, `x.argmax(axis=0)` | Function or method, which pass it on, then type slot once per column | The same kernels, on columns of any length |
 | `np.clip(x, lo, hi)`, `x.clip(lo, hi)` | Function or method, then the `clip` ufunc's inner loop | The `clip` kernels; on int64, a loop of the binding's |
 | `np.round(x, d)`, `np.around(x, d)`, `x.round(d)` | Function, then method; or method | A loop of the binding's, `round_f64` |
 | `np.median(x)` | Function | A loop of the binding's, `median_f64` |
@@ -182,7 +182,7 @@ A 14x speedup on 16 elements has almost nothing to do with assembly: the loop is
 
 The same is true of everything that is not a hooked function: `a + b` on 16 float64 elements costs about 250 ns, `a * 2.0` 400 ns and `a > 0` 500 ns, while the loops take a few. The ufunc call hook, on the call pointer inside each of NumPy's ufunc objects, which every operator of an array calls through, takes that out without a kernel of its own: it calls the inner loop NumPy would have run, directly ([Each hook, exactly](#each-hook-exactly)). The result is NumPy's by construction, and floating-point flags go to NumPy's own handler, so warnings and `np.errstate` are unchanged. It makes small elementwise calls 1.6x to 3.8x faster ([ufunc-lane-design.md](https://github.com/sofeikov/hotkernels/blob/main/docs/ufunc-lane-design.md)). What it cannot remove is NumPy's allocation of the result: 83 ns of the lane's 125 ns on 16 elements, spent on the memory handler's context variable, a capsule lookup and `tracemalloc`, none of which a binding can skip without bypassing a handler the user may have set.
 
-There is a mirror-image case. The type slot must take the interpreter lock (see below), which costs about 40 ns per call, more than the kernel saves on a short array. So that hook leaves runs under 128 elements to NumPy. A method already holds the lock, so `x.argmax()` on a short contiguous array is served by the method hook instead: 55 ns against NumPy's 172 ns at 16 elements. Where a hook cannot win, it stands aside: the exit criterion was that no entry point is slower than NumPy at any size measured.
+There was a mirror-image case. The type slot used to take the interpreter lock (see below), which cost about 40 ns per call, more than the kernel saved on a short array, so that hook left runs under 128 elements to NumPy. Since the kernels became safe against a concurrent writer it runs without the lock and takes runs of any length, 1.2x to 2.9x faster than NumPy's own loop on runs of 4 to 256 elements. `x.argmax()` on a short contiguous array is still served by the method hook above it: 55 ns against NumPy's 172 ns at 16 elements. Where a hook cannot win, it stands aside: the exit criterion was that no entry point is slower than NumPy at any size measured.
 
 ## Scratch output and the cost of allocation
 
@@ -237,13 +237,13 @@ The binding's check is what handles each row today. Fixing the kernels themselve
 
 ## Threads
 
-NumPy releases Python's interpreter lock around long loops so that other threads can run. The binding follows NumPy's lead, with two exceptions that kernel properties described earlier called for:
+NumPy releases Python's interpreter lock around long loops so that other threads can run. The binding follows NumPy's lead, with one exception that a kernel property described earlier calls for:
 
 - **Inner loop** (`clip`, and `add`, `subtract`, `multiply` and `divide` on Apple Silicon): the loop runs wherever NumPy's loop ran, lock held or released as NumPy decided.
 - **Function, method, indexing and bottleneck hooks**: release the lock above 8,192 elements, as a kernel is a pure function touching no Python object.
 - **Ufunc call hook**: releases the lock around NumPy's loop above 500 elements, the threshold NumPy itself uses. A loop that needs the Python API is not taken at all.
-- **Type slot (`argmax`)**, the first exception: *takes* the lock. The kernels read the array twice, and were not safe against a concurrent writer when the hook was written. Both looks are bounded now, on both architectures, and the hook keeps the lock until a change of its own releases it.
-- **Masked assignment**, the second, written as `x[mask] = v`, `np.putmask` or `np.copyto(..., where=mask)`: keeps the lock, because the kernel [rewrites unselected elements]([[ root ]]report/selection/#masked-assignment-write-what-you-did-not-change) with their own bits. That blocks other Python threads for about 180 µs per million elements. The float32 and int32 kernel writes only the selected elements, and keeps the lock all the same, so that the four element types behave alike.
+- **Type slot (`argmax`)**: runs where NumPy's loop ran, without the lock. It used to take the lock back, while the kernels, which read the array twice, were not safe against a concurrent writer. Both looks are bounded now, on both architectures.
+- **Masked assignment**, the exception, written as `x[mask] = v`, `np.putmask` or `np.copyto(..., where=mask)`: keeps the lock, because the kernel [rewrites unselected elements]([[ root ]]report/selection/#masked-assignment-write-what-you-did-not-change) with their own bits. That blocks other Python threads for about 180 µs per million elements. The float32 and int32 kernel writes only the selected elements, and keeps the lock all the same, so that the four element types behave alike.
 
 Free-threaded Python, which has no such lock, is not supported: `install()` does nothing there and says why.
 

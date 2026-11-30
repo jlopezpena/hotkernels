@@ -104,7 +104,7 @@ A kernel takes a call only when the array is a plain, contiguous `ndarray` of th
 
 | You write | Element types | A kernel takes it when |
 |---|---|---|
-| `np.argmax(x)`, `np.argmin(x)`, `x.argmax()`, `x.argmin()` | float32, float64 | For these types, including strided input and `axis=` (one kernel call per row or column). A strided run or a row shorter than 128 elements stays with NumPy, which is as fast there, except as in the next row |
+| `np.argmax(x)`, `np.argmin(x)`, `x.argmax()`, `x.argmin()` | float32, float64 | For these types, including strided input and `axis=` (one kernel call per row or column). Runs and rows of any length |
 | `np.argmax(m, axis=1)`, `m.argmax(axis=1)`, and `argmin` | float32, float64 | `m` is two-dimensional, in C order, with at least one column; `axis` is the number 1 or -1, by position or by name; no `out` and no `keepdims`. Rows of any length: narrow rows, such as the scores of a classifier with a few classes, gain most |
 | `np.clip(x, lo, hi)`, `x.clip(lo, hi)` | float32, float64; int64 on arrays of up to 4,096 elements | Scalar bounds with `lo <= hi`; the output is a new array or the array itself (`np.clip(x, lo, hi, out=x)`), not another array that overlaps it. Small arrays gain most with bounds that are Python numbers and no `out` other than `x` itself. For int64, both bounds are Python ints or `np.int64` and there is no `out`: see below |
 | `x[mask]` | float32, float64, int32, int64, int16, uint16, uint8, int8, bool | The mask has the shape of `x`, of any number of dimensions. A mask over the rows of a two-dimensional `x` stays with NumPy |

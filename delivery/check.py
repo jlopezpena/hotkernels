@@ -482,9 +482,9 @@ def _clip_direct_path(binding) -> bool:
 
 
 # Shapes for the checks that one Python call of argmax counts once in
-# report(), however many times NumPy calls the type slot for it: rows of
-# three, which the slot passes on one by one, and columns of 1,000, which the
-# slot takes one by one with `axis=0`.
+# report(), however many times NumPy calls the type slot for it: short rows
+# of a three-dimensional array, which the rows hook leaves to NumPy and the
+# slot takes one by one, and columns of 1,000, which it takes with `axis=0`.
 _COUNTED_ROWS_SHAPE = (300, 3, 2)
 _COUNTED_COLUMNS_SHAPE = (1000, 4)
 
@@ -541,8 +541,8 @@ def installation_checks() -> Summary:
     checks.append(("report() renders when installed", "installed" in str(hotkernels.report())))
     checks.append(("np.clip and x.clip reach the kernels without the clip loop", _clip_direct_path(binding)))
     rows = np.ones(_COUNTED_ROWS_SHAPE)
-    checks.append(("one np.argmax over many short rows counts once as left to NumPy",
-                   _counted_once(binding, lambda: np.argmax(rows, axis=-1), 1)))
+    checks.append(("one np.argmax over many short rows counts once as a kernel call",
+                   _counted_once(binding, lambda: np.argmax(rows, axis=-1), 0)))
     columns = np.ones(_COUNTED_COLUMNS_SHAPE)
     checks.append(("one x.argmax(axis=0) over many long columns counts once as a kernel call",
                    _counted_once(binding, lambda: columns.argmax(axis=0), 0)))

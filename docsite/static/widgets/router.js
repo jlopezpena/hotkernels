@@ -14,9 +14,6 @@
 
 import { h, seg } from "./util.js";
 
-// Below this many elements the type-slot hook leaves the call to NumPy's own
-// loop (HK_SLOT_MIN_N in hook_slot.c).
-const SLOT_MIN_N = 128;
 // Most elements the ufunc lane takes (LANE_MAX_ELEMENTS in hook_ufunc.c).
 const LANE_MAX_N = 16384;
 // Most elements the binding's int64 clip and float64 round loops take
@@ -105,9 +102,7 @@ function common(c, { layout, given = [], size = null }) {
 function slotStage(via, rows = false) {
   return {
     hook: "slot", via, note: SLOT_NOTE, applies: (c) => c.type.k !== undefined,
-    checks: (c) => [rows
-      ? check(`each row has at least ${SLOT_MIN_N} elements: the hook has to take the interpreter lock, which costs more than the kernel saves on a short row`, !c.extra.narrow)
-      : check(`at least ${SLOT_MIN_N} elements: the hook has to take the interpreter lock, which costs more than the kernel saves on a short run`, c.n >= SLOT_MIN_N)],
+    checks: () => [check(`a run of any length: the kernel runs without the interpreter lock, as NumPy's own loop does, and is faster than it on short runs too`, true)],
     serve: (c) => kernel(c.type.k, rows ? "once per row" : ""),
   };
 }

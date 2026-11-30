@@ -11,12 +11,14 @@
 // needs no checks of its own.
 #include "binding.h"
 
-// Below this many elements the hook leaves the call to NumPy's own loop.
-// The kernel has to take the interpreter lock (see below), which costs more
-// than the kernel saves on a short run. Short calls without an axis,
-// `np.argmax(x)` and `x.argmax()`, are served by the function and method
-// hooks instead, which already hold the lock.
-#define HK_SLOT_MIN_N 128
+// The fewest elements the kernels take (their specs' min_n). NumPy raises on
+// an empty array before it calls the slot, so this only guards a caller that
+// does not. Every longer run goes to the kernel: without the interpreter lock
+// (see below) the kernel was faster than NumPy's own loop at every length
+// timed from Python, 4 to 256 elements (1.2x to 2.9x on the Apple M1 Pro,
+// `np.argmax(m, axis=0)` on columns of that length). It used to leave runs
+// under 128 elements to NumPy, when taking the lock cost about 40 ns a call.
+#define HK_SLOT_MIN_N 1
 
 // One hooked slot.
 typedef struct {
@@ -36,19 +38,19 @@ static hk_slot slots[4];
 // belongs to (hk_argext_mark): `axis=` makes NumPy call the slot once per row,
 // and the method hook then counts the whole Python call once.
 //
-// NumPy releases the interpreter lock around argmax. The kernels read the
-// array twice and are not safe if it changes in between (issue 9), so the
-// hook takes the lock back for the kernel. That stops Python threads; code
-// that writes the array without the lock is not stopped.
+// NumPy releases the interpreter lock around argmax, and the kernel runs
+// without it, as NumPy's own loop does. Both kernels of each architecture
+// bound their second look at the array (issue 56): if another thread writes
+// it during the call, the result is still an index inside it and nothing
+// outside it is read. The counters are atomic and hk_argext_mark belongs to
+// the calling thread (binding.h), so neither needs the lock either.
 #define HK_SLOT_FUNCTION(function, index, kernel, kernel_id, c_type, operation)        \
     static int function(void *data, npy_intp n, npy_intp *result, void *array) {       \
         if (n < HK_SLOT_MIN_N) {                                                       \
             if (!hk_argext_mark.active) hk_pass(operation);                            \
             return slots[index].original(data, n, result, array);                      \
         }                                                                              \
-        PyGILState_STATE lock = PyGILState_Ensure();                                   \
         *result = (npy_intp)kernel((const c_type *)data, (size_t)n);                   \
-        PyGILState_Release(lock);                                                      \
         if (hk_argext_mark.active) {                                                   \
             hk_argext_mark.taken = true;                                               \
             hk_argext_mark.slot_kernel = kernel_id;                                         \
