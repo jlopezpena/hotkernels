@@ -19,6 +19,7 @@ strict stand-in raises `NotGathered` there instead.
 """
 from __future__ import annotations
 
+import inspect
 import operator
 import sys
 import warnings
@@ -39,7 +40,7 @@ except ImportError:
     _built_core = None
 
 # The version of `_core.c` this file was written against. A module built from another is not used.
-CORE_VERSION = 40
+CORE_VERSION = 41
 
 # NumPy functions that answer from the shape alone, and the attribute that answers each.
 SHAPE_QUESTIONS = {np.shape: "shape", np.ndim: "ndim", np.size: "size"}
@@ -63,6 +64,10 @@ WHOLE_INDEX = (Ellipsis,)
 
 # In-place ufunc calls, `np.clip` and the roundings take `out=`; these functions are deferred as writes when they do.
 OUT_FUNCTIONS = frozenset({np.clip, np.round, np.around})
+# The parameter by which a NumPy function or a method of `ndarray` is given the array it writes its result into.
+OUT = "out"
+# The kinds of parameter that can be given by position. A parameter after `*args` cannot.
+POSITIONAL_KINDS = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
 # Functions that give one new array or number, which never shares memory with an argument, whatever they are
 # given. With small calls made at once (`at_once_below`) the C core calls one of these on small arrays that have
 # their values without asking the rules: the result is an array of its own either way.
@@ -96,6 +101,12 @@ VALUED = tuple((kind, strict) for kind in ("", graph.AT_ONCE) for strict in (Fal
 IN_PLACE_UFUNCS = {operator.iadd: np.add, operator.isub: np.subtract, operator.imul: np.multiply,
                    operator.itruediv: np.true_divide}
 
+# Where each callable a call is made with takes `out` by position, counted from 0 with the array a method is
+# called on as the first: `np.sum` and `ndarray.sum` at 3, `np.dot` at 2; None for one that takes no `out` by
+# position. Filled as calls come, by `_out_place`, and for each method `_reduction` builds by the function that
+# calls it. The C core reads the same dictionary (`out_places`) and leaves a callable that is not in it yet to
+# the Python road, which puts it there.
+_out_places: dict[Callable[..., Any], int | None] = {}
 # The element-by-element writes that `_fits_elementwise` found to fit, by what
 # `_fit_key` writes down of each. Only those: one that does not fit is made at
 # once, or raises, and is looked at again every time.
@@ -862,6 +873,134 @@ def _write(operation: Callable[..., Any], name: str, args: tuple, kwargs: dict, 
         _hand_out(name, _strict(args, kwargs), True, [lazy._node for lazy in _lazies_in((args, kwargs))],
                   f"{name} would write the values of a lazy array into an ndarray: call .gather() on the lazy array first")
     operation(*_valued(args), **_valued(kwargs))
+
+
+def _parameter_place(function: Callable[..., Any]) -> int | None:
+    """Say where a NumPy function or a method of `ndarray` takes `out` by position, from its signature.
+
+    Args:
+        function: A NumPy function, or a method of `ndarray` as the class has
+            it (`np.ndarray.sum`), whose first parameter is the array it is
+            called on.
+
+    Returns:
+        The place of `out` among the positional parameters, counted from 0.
+        None when `out` cannot be given by position (`np.einsum`, where it
+        follows `*operands`), when there is no `out`, and when Python cannot
+        read the signature: a call of such a function is taken to name its
+        output by keyword or not at all.
+    """
+    try:
+        parameters = inspect.signature(function).parameters.values()
+    except (TypeError, ValueError):
+        return None
+    for place, parameter in enumerate(parameters):
+        if parameter.kind not in POSITIONAL_KINDS:
+            return None
+        if parameter.name == OUT:
+            return place
+    return None
+
+
+def _out_place(function: Callable[..., Any]) -> int | None:
+    """Say where a NumPy function or a method of `ndarray` takes `out` by position, worked out once for each.
+
+    Args:
+        function: As for `_parameter_place`.
+
+    Returns:
+        What `_parameter_place` says, remembered in `_out_places`.
+    """
+    try:
+        return _out_places[function]
+    except KeyError:
+        place = _out_places[function] = _parameter_place(function)
+        return place
+
+
+def _named_out(place: int | None, args: tuple, kwargs: dict) -> Any:
+    """Find the output a call names, by keyword or by position.
+
+    `np.sum(x, 0, None, y)` and `x.sum(0, None, y)` write into `y` as
+    `np.sum(x, 0, out=y)` does.
+
+    Args:
+        place: Where the callable takes `out` by position, from `_out_place`.
+        args: The call's positional arguments, the array first for a method.
+        kwargs: Its keyword arguments.
+
+    Returns:
+        What was given as `out`, or None when the call names no output (an
+        `out` given as None names none).
+    """
+    target = kwargs.get(OUT)
+    if target is None and place is not None and len(args) > place:
+        target = args[place]
+    return target
+
+
+def _out_by_keyword(place: int | None, args: tuple, kwargs: dict) -> tuple[tuple, dict]:
+    """Give the output of a call by keyword where it was the last argument given by position.
+
+    `np.round(x, 1, y)` is `np.round(x, 1, out=y)`: the rule for writes
+    (`_write_out`) then sees the call as it sees the one written that way,
+    and NumPy makes the same call.
+
+    Args:
+        place: Where the callable takes `out` by position, from `_out_place`.
+        args: The call's positional arguments.
+        kwargs: Its keyword arguments.
+
+    Returns:
+        (positional arguments, keyword arguments): the output moved to `out=`
+        when it was the last positional argument; the call as written when
+        it was given by keyword, or was followed by more positional arguments.
+    """
+    if place is not None and len(args) == place + 1 and OUT not in kwargs:
+        return args[:place], {**kwargs, OUT: args[place]}
+    return args, kwargs
+
+
+def _write_named(operation: Callable[..., Any], name: str, args: tuple, kwargs: dict, target: Any) -> Any:
+    """Make a call that writes into the output it names, after computing everything pending, and give the output.
+
+    A method called with `out=` writes as the function does: something
+    pending may read the output, so it is computed before the output changes.
+
+    Args:
+        operation: The NumPy callable.
+        name: The call's name, for the counters and for messages.
+        args: Positional arguments, possibly holding lazy arrays, the output among them when it was given by position.
+        kwargs: Keyword arguments, possibly holding lazy arrays.
+        target: What the call names as its output: an array, or a tuple of them.
+
+    Returns:
+        The output, as NumPy returns it.
+
+    Raises:
+        NotGathered: As for `_write`.
+    """
+    _write(operation, name, args, kwargs, target if isinstance(target, tuple) else (target,))
+    return target
+
+
+def _method_at_once(method: Callable[..., Any], call: str, place: int | None, operands: tuple, kwargs: dict) -> Any:
+    """Make a call of a method of `ndarray` that the layer has no rule for: a write if it names its output, else at once.
+
+    Args:
+        method: The function that calls the method on its first argument (`_method`).
+        call: The call's name, for the counters and for messages.
+        place: Where the method takes `out` by position, the array counted, from `_out_place`.
+        operands: The lazy array, then the method's positional arguments.
+        kwargs: The method's keyword arguments.
+
+    Returns:
+        The output for a write; otherwise the result made at once.
+    """
+    target = _named_out(place, operands, kwargs)
+    if target is not None:
+        return _write_named(method, call, operands, kwargs, target)
+    return _at_once(method, call, operands, kwargs)
 
 
 def _compute_for_small(lazy: "LazyArray") -> None:
@@ -1717,13 +1856,20 @@ def _reduction(function: Callable[..., Any], name: str) -> Callable[..., Any]:
         `np.sum(x, axis=None, keepdims=False)`. The values would be the same,
         but code that looks at how a call is spelled would not treat it the
         same: the kernels of `hotkernels.install()` take `x.sum()` and leave a
-        sum that names an axis or `keepdims` to NumPy.
+        sum that names an axis or `keepdims` to NumPy. A call that names an
+        output, by keyword or by position (`x.sum(0, None, y)`), is a write
+        into it, made after everything pending is computed (`_write_named`).
     """
     method = _method(name)
+    # Where the method takes `out` by position; kept by the function that calls it, for the C core's road too.
+    place = _out_places[method] = _parameter_place(getattr(np.ndarray, name))
 
     def reduce(self, *args, **kwargs):
         """Reduce the array, with the arguments `ndarray`'s method of this name takes."""
         operands = (self,) + args
+        target = _named_out(place, operands, kwargs)
+        if target is not None:
+            return _write_named(method, f"ndarray.{name}", operands, kwargs, target)
         deferred = _try_defer(method, name, operands, kwargs, function, sys._getframe(1))
         return deferred if deferred is not None else _at_once(method, f"ndarray.{name}", operands, kwargs)
     reduce.road = ("reduction", method, name, function)
@@ -1988,8 +2134,9 @@ class LazyArray:
 
         Returns:
             For a method of `ndarray`, a function that makes the call at once
-            on the gathered array (after computing everything pending, if the
-            method writes).
+            on the gathered array; after computing everything pending, if the
+            method writes into the array or into an output the call names
+            (`x.cumsum(out=y)`, `x.clip(0, 1, y)`).
 
         Raises:
             AttributeError: For a name `ndarray` lacks, and for every
@@ -2012,7 +2159,8 @@ class LazyArray:
         method, call = _method(name), f"ndarray.{name}"
         if name in WRITING_METHODS:
             return lambda *args, **kwargs: _write(method, call, (self,) + args, kwargs, (self,))
-        return lambda *args, **kwargs: _at_once(method, call, (self,) + args, kwargs)
+        place = _out_place(attribute)
+        return lambda *args, **kwargs: _method_at_once(method, call, place, (self,) + args, kwargs)
 
     # ---- NumPy's two protocols.
 
@@ -2063,15 +2211,18 @@ class LazyArray:
             An answer from the shape alone; a pending lazy array; the output
             of a call that writes; or the result made at once.
         """
-        if func not in HANDLED_APART and (not kwargs or kwargs.get("out") is None):
+        # The output the call names, by keyword or by position: `np.sum(x, 0, None, y)` writes into `y`.
+        place = _out_place(func)
+        target = _named_out(place, args, kwargs)
+        if func not in HANDLED_APART and target is None:
             # The common case, which none of the roads below takes.
             deferred = _try_defer(func, func.__name__, args, kwargs, None, sys._getframe(1))
             return deferred if deferred is not None else _at_once(func, f"np.{func.__name__}", args, kwargs)
         call = f"np.{func.__name__}"
         if func in SHAPE_QUESTIONS and len(args) == 1 and not kwargs and isinstance(args[0], LazyArray):
             return getattr(args[0], SHAPE_QUESTIONS[func])
-        target = kwargs.get("out")
         if target is not None:
+            args, kwargs = _out_by_keyword(place, args, kwargs)
             if func in OUT_FUNCTIONS and set(kwargs) == {"out"} and _write_out(func, func.__name__, args, target):
                 return target
             _write(func, call, args, kwargs, target if isinstance(target, tuple) else (target,))
@@ -2346,6 +2497,9 @@ def _set_up(core: Any) -> None:
         core: The module built from `_core.c`.
     """
     from . import namespace  # Imports this module, so not at the top.
+    # The functions the core calls on values have their place of `out` known before it is asked for.
+    for function in FRESH_FUNCTIONS | NEVER_DEFERRED:
+        _out_place(function)
     core.setup(Node=Node, LazyArray=LazyArray, Cell=_Cell, Step=_Step, ufunc=np.ufunc, ndarray=np.ndarray,
                graph_names=vars(graph), rules_names=vars(rules), numbers=graph._numbers, pending=graph._pending,
                forget=graph._forget, counts=graph.COUNTS, origins=graph._origins, specs=graph._specs, plans=rules._plans,
@@ -2362,7 +2516,7 @@ def _set_up(core: Any) -> None:
                write_kind=rules.WRITE, LazyCallable=namespace.LazyCallable, LazyNumPy=namespace.LazyNumPy,
                at_once=graph.AT_ONCE, handled_apart=HANDLED_APART, shaped_like=SHAPED_LIKE,
                fresh_functions=FRESH_FUNCTIONS, never_deferred=NEVER_DEFERRED, at_once_result=_made_lazy, valued=VALUED, generic=np.generic, in_place_ufuncs=IN_PLACE_UFUNCS,
-               deferred_kinds="".join(sorted(rules.DEFERRED_KINDS)))
+               deferred_kinds="".join(sorted(rules.DEFERRED_KINDS)), out_places=_out_places)
 
 
 def use_core(core: Any) -> None:

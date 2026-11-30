@@ -45,7 +45,7 @@
 
 /* Raised by one whenever this file and the Python it stands for change together, so that a module built from an
  * older source is not used: array.py asks for the number it was written against. */
-#define CORE_VERSION 40
+#define CORE_VERSION 41
 
 /* A field of an instance of a class with `__slots__`, by its offset. */
 #define SLOT(object, offset) (*(PyObject **)((char *)(object) + (offset)))
@@ -177,6 +177,7 @@ static PyObject *in_place_ufuncs;    /* `array.IN_PLACE_UFUNCS`: the ufunc behin
 static PyObject *never_deferred;     /* `array.NEVER_DEFERRED`: functions with no rule, whose one result is a new array */
 static PyObject *at_once_result;     /* `array._made_lazy`: what makes the result of a call made at once lazy */
 static PyObject *out_names;          /* ("out",): the keyword names of a call that names its output and nothing else */
+static PyObject *out_places;         /* `array._out_places`: where each callable takes `out` by position, or None */
 /* `dtype.kind` of the element types the layer defers, from `rules.DEFERRED_KINDS`, ended by a zero. */
 #define MOST_KINDS 16
 static char deferred_kinds[MOST_KINDS];
@@ -3994,6 +3995,32 @@ is_plain_argument(PyObject *arg)
     return 1;
 }
 
+/* Whether a call names its output by position, as `array._named_out` reads it: `np.sum(x, 0, None, y)` and
+ * `x.sum(0, None, y)` write into `y` as `out=y` does, and the eager program then has `y` changed and gets `y`
+ * back. `operation` is the NumPy function called, or for a method the function that calls it on the array
+ * (`array._method`), and `given` its `count` positional arguments, the array first for a method. Where it takes
+ * `out` is read from `array._out_places`, which holds every function and method the calls made here on values
+ * are made for. 1 for a call that names its output by position, and for a callable not in it, which is Python's
+ * to answer; 0 for one that does not. Never leaves an error set. */
+static int
+names_out_by_position(PyObject *operation, PyObject *const *given, Py_ssize_t count)
+{
+    PyObject *place = PyDict_GetItemWithError(out_places, operation);
+    if (place == NULL) {
+        PyErr_Clear();
+        return 1;
+    }
+    if (place == Py_None) {
+        return 0;
+    }
+    Py_ssize_t at = PyLong_AsSsize_t(place);
+    if (at < 0) {
+        PyErr_Clear();
+        return 1;
+    }
+    return count > at && given[at] != Py_None;
+}
+
 /* The most arguments, the array among them, a method called by `method_now` may have. */
 #define MOST_METHOD_ARGUMENTS 8
 
@@ -4002,13 +4029,18 @@ is_plain_argument(PyObject *arg)
  * listed as giving one new array that shares no memory with an argument (`fresh_functions`), on arrays of the
  * element types the layer defers and with no length of zero, and with every other argument a plain value: the
  * calls the rules would have had written as a node, whose node would have made this very call. `args[0]` is the
- * lazy array and `name` the method's name. Returns a new lazy array, `Miss` for what the ordinary road decides,
- * or NULL with NumPy's error, which is the program's at that line. */
+ * lazy array, `name` the method's name and `method` the function that calls it (`names_out_by_position`). A call
+ * that names its output, by keyword or by position, is a write: NumPy would write into the output's memory with
+ * nothing pending computed first, and the result would be a second lazy array on that memory. Returns a new lazy
+ * array, `Miss` for what the ordinary road decides, or NULL with NumPy's error, which is the program's at that
+ * line. */
 static PyObject *
-method_now(PyObject *name, PyObject *function, PyObject *const *args, Py_ssize_t count, PyObject *kwnames)
+method_now(PyObject *name, PyObject *method, PyObject *function, PyObject *const *args, Py_ssize_t count,
+           PyObject *kwnames)
 {
     Py_ssize_t named = kwnames ? PyTuple_GET_SIZE(kwnames) : 0;
-    if (small_limit == 0 || function == NULL || count + named > MOST_METHOD_ARGUMENTS) {
+    if (small_limit == 0 || function == NULL || count + named > MOST_METHOD_ARGUMENTS
+        || names_out_by_position(method, args, count)) {
         return Miss;
     }
     int fresh = PySet_Contains(fresh_functions, function);
@@ -4222,7 +4254,9 @@ road_call(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kw
             int any_size = fresh > 0 && fusible_calls != NULL && PySet_Contains(fusible_calls, function) == 0;
             if (fresh < 0 || PyErr_Occurred()) {
                 PyErr_Clear();
-            } else if (fresh) {
+            } else if (fresh && !names_out_by_position(function, args + 1, count - 1)) {
+                /* Not a call that names its output by position, `np.sum(x, 0, None, y)`: that is a write, and
+                 * Python's to make after computing what is pending. */
                 PyObject *stack[8], *values[8];
                 Py_ssize_t held = 0;
                 int ready = 1, strict = SLOT(args[0], callable_at[F_STRICT]) == Py_True;
@@ -4279,7 +4313,8 @@ road_call(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kw
             int never = PySet_Contains(never_deferred, function);
             if (never < 0) {
                 PyErr_Clear();
-            } else if (never) {
+            } else if (never && !names_out_by_position(function, args + 1, count - 1)) {
+                /* Not `np.clip(x, lo, hi, y)`, a write by position: Python's, as for the functions above. */
                 PyObject *stack[8], *values[8];
                 Py_ssize_t held = 0;
                 int ready = 1, strict = SLOT(args[0], callable_at[F_STRICT]) == Py_True;
@@ -4499,7 +4534,7 @@ road_call(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kw
     }
     case REDUCTION:
         /* (self, *args, **kwargs): the node calls the method on the value, with the arguments as written. */
-        result = method_now(road->name, road->ruled_as, args, count, kwnames);
+        result = method_now(road->name, road->operation, road->ruled_as, args, count, kwnames);
         if (result != Miss) {
             break;
         }
@@ -6623,7 +6658,8 @@ module_setup(PyObject *module, PyObject *args, PyObject *given)
         || take(given, "shaped_like", NULL, &shaped_like) || take(given, "fresh_functions", NULL, &fresh_functions) || take(given, "LazyCallable", &PyType_Type, &standin_call)
         || take(given, "LazyNumPy", &PyType_Type, &standin_module) || take(given, "slots", &PyTuple_Type, &slots)
         || take(given, "valued", &PyTuple_Type, &valued) || take(given, "in_place_ufuncs", &PyDict_Type, &in_place_ufuncs)
-        || take(given, "never_deferred", &PyFrozenSet_Type, &never_deferred) || take(given, "at_once_result", NULL, &at_once_result)) {
+        || take(given, "never_deferred", &PyFrozenSet_Type, &never_deferred) || take(given, "at_once_result", NULL, &at_once_result)
+        || take(given, "out_places", &PyDict_Type, &out_places)) {
         return NULL;
     }
     PyObject *generic = PyDict_GetItemString(given, "generic"), *kinds = PyDict_GetItemString(given, "deferred_kinds");

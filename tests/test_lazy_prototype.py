@@ -466,6 +466,58 @@ def test_a_write_into_an_array_of_the_layers_own_is_a_node():
     assert same(expected[2], before.gather()) and same(expected[0], w.gather())
 
 
+# The calls that name the array they write into, by keyword or by position: each is given the module, the array
+# it reads and the output, and returns what the call returns. A method the layer builds (`x.sum`, `x.dot`,
+# `x.cumsum`), a method of `ndarray` the layer passes on (`x.clip`, `x.take`), and a function given its output
+# by position, through the stand-in and through NumPy's own.
+OUTPUT_WRITES = {
+    "x.sum(axis=0, out=y)": lambda np, x, y: x.sum(axis=0, out=y),
+    "x.sum(0, None, y)": lambda np, x, y: x.sum(0, None, y),
+    "x.max(0, y)": lambda np, x, y: x.max(0, y),
+    "x.T.dot(v, y)": lambda np, x, y: x.T.dot(np.ones(2), y),
+    "x[0].cumsum(out=y)": lambda np, x, y: x[0].cumsum(out=y),
+    "x[1].round(1, y)": lambda np, x, y: (x[1] / 7).round(1, y),
+    "x[0].clip(1, 2, out=y)": lambda np, x, y: x[0].clip(1, 2, out=y),
+    "x[1].clip(4, 4.5, y)": lambda np, x, y: x[1].clip(4, 4.5, y),
+    "x.take([2, 0, 1], None, y)": lambda np, x, y: x.take([2, 0, 1], None, y),
+    "np.sum(x, 0, None, y)": lambda np, x, y: np.sum(x, 0, None, y),
+    "numpy.sum(x, 0, None, y)": lambda np, x, y: numpy.sum(x, 0, None, y),
+    "np.clip(x[0], 1, 2, y)": lambda np, x, y: np.clip(x[0], 1, 2, y),
+    "np.round(x[1] / 7, 2, y)": lambda np, x, y: np.round(x[1] / 7, 2, y),
+    "np.dot(x.T, v, y)": lambda np, x, y: np.dot(x.T, np.ones(2), y),
+}
+
+
+@pytest.mark.parametrize("name", OUTPUT_WRITES)
+def test_a_call_that_names_its_output_writes_after_what_was_written_before_it(name: str):
+    """A method or function with `out`, by keyword or by position, leaves an expression written before it reading the old contents."""
+    write = OUTPUT_WRITES[name]
+
+    def program(np):
+        """Read the output in a pending expression, write into it, and return the expression, the output and the result."""
+        x = np.arange(6.0).reshape(2, 3) + 0
+        y = np.zeros(3)
+        before = y + 1
+        returned = write(np, x, y)
+        return before, y, returned
+
+    expected_before, expected_out, expected_returned = program(numpy)
+    before, out, returned = program(lazy)
+    assert expected_returned is expected_out and returned is out
+    assert same(expected_before, before.gather()) and same(expected_out, out.gather())
+
+
+def test_a_call_that_names_its_output_by_position_writes_into_a_plain_array():
+    """`x.sum(0, None, y)` into an `ndarray`: what is pending is computed first, and NumPy's values land in `y`."""
+    x = lazy.arange(6.0).reshape(2, 3) + 0
+    plain = numpy.zeros(3)
+    reader = lazy.asarray(plain) + 1
+    assert x.sum(0, None, plain) is plain
+    assert same(numpy.array([3.0, 5.0, 7.0]), plain) and same(numpy.ones(3), reader.gather())
+    error = raised(lambda: strict.arange(6.0).reshape(2, 3).sum(0, None, numpy.zeros(3)))
+    assert isinstance(error, NotGathered)
+
+
 def test_a_write_reaches_every_view_and_a_write_through_a_view_reaches_the_array():
     """Views are views of the array's contents now: they follow writes, and writes through them are writes into it."""
     def program(np):
