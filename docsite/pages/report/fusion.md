@@ -225,7 +225,7 @@ NumPy reports overflow, division by zero and invalid operations as warnings, or 
 
 - **An exception the program silenced costs nothing.** Under `np.errstate(all="ignore")`, and for underflow always, the kernel's result is kept.
 - **An expression that raises one is computed twice.** The line that wrote it is remembered, and its expressions are left to NumPy from then on, so a loop pays once.
-- **A comparison raises a flag NumPy does not report.** The processor's comparison marks a NaN operand as an invalid operation, and NumPy's comparison clears that flag. The fused flux limiter is therefore computed by NumPy's calls when its data has a NaN, unless the program has silenced invalid operations. The kernel for `np.where(a <= s, b, c)` compares with the quiet comparison on x86-64, which raises nothing, so data with a NaN is still the kernel's.
+- **A comparison raises a flag NumPy does not report.** The processor's comparison marks a NaN operand as an invalid operation, and NumPy's comparison clears that flag. The fused flux limiter is therefore computed by NumPy's calls when its data has a NaN, unless the program has silenced invalid operations. The kernel for `np.where(a <= s, b, c)` raises nothing, so data with a NaN is still the kernel's: on x86-64 by the quiet comparison, and on ARM64, which has none for an order, by comparing `fmax(a, s)` with `s` for equality.
 
 ### The one thing not specified: which NaN
 

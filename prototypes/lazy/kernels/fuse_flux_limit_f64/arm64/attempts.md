@@ -18,6 +18,14 @@ All figures are from an Apple M1 Pro, with the kernel's spec not yet on `main` (
 - **Kept:** yes
 - **Notes:** 65,536: 1.00x, 262,144: 1.05x, 1,048,576: 1.07x, 4,194,304: 1.02x, 16,777,216: 1.01x. Nothing changes below 65,536 elements. The gain is smaller the more arrays the loop reads: 1.2x with two, 1.1x with three.
 
+## 3. A comparison that raises no flag for a NaN
+
+- **Idea:** `fcmgt` raises the invalid-operation flag for a quiet NaN, and the layer then drops the kernel's result and computes the expression with NumPy's calls. `fuse_where_le_f64` compares as `fmax(a, s) == s`, which raises nothing. For `p > lo` the same needs `fmin(p, lo) == lo` and not `p == lo`: four instructions on every vector (`fmin`, two `fcmeq`, `bic`) where `fcmgt` is one. Data with a NaN would then stay the kernel's.
+- **check:** pass, 188,668 cases
+- **compare:** significantly slower, 0.911x [0.909 – 0.912]
+- **Kept:** no
+- **Notes:** 0.75x at 4,096 elements, the length a program calls it with, and 0.78x to 0.90x below; level from 16,384, where memory sets the pace. No program of the corpus hands the flux limiter a NaN, so the gain would be on data no program has.
+
 ## As it stands
 
 `uv run judge run fuse_flux_limit_f64 --unlocked`: 6.52x over the compiled `naive.c` across the judge's sizes [6.51 – 6.53]. Against NumPy's passes for the same expression, called from Python: 4,096: 6.98x, 65,536: 3.16x, 1,048,576: 3.00x, 16,777,216: 2.47x.
