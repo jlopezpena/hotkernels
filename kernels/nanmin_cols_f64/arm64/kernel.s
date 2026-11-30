@@ -34,20 +34,35 @@
 // and the rest covered the same way. One column alone is done in the low lane
 // of v16.
 //
-// The fast pass takes the rows in tiles of about TILE_BYTES, so that a matrix
-// whose blocks are several is read from memory once: for each tile, each block
-// starts from out (from +inf in the first tile), runs over the tile's rows and
-// is stored back to out. The exact pass takes all the rows as one tile; taking
-// a column's rows in consecutive runs would give the same bits as well.
+// The fast pass takes the rows in tiles of about TILE_BYTES (SMALL_TILE_BYTES
+// for a matrix larger than the caches), so that a matrix whose blocks are
+// several is read from memory once: for each tile, each block starts from out
+// (from +inf in the first tile), runs over the tile's rows and is stored back
+// to out. The exact pass takes all the rows as one tile; taking a column's
+// rows in consecutive runs would give the same bits as well.
+//
+// A signalling NaN is the one case the results of the fast pass cannot show:
+// `fminnm` makes it a quiet NaN, and the next `fminnm` of that with a number
+// is the number, so the column's minimum so far is lost. It is the only thing
+// in the fast pass that raises FPSR's invalid-operation flag (IOC), so FPSR is
+// read after the fast pass and a raised IOC sends the whole matrix to the
+// exact pass. A flag the caller left set is cleared first and set again on
+// return, so flags are only ever added. A matrix of fewer than
+// FAST_MIN_ELEMENTS elements, or with an unusual FPCR (flush-to-zero, default
+// NaN), goes to the exact pass directly.
 //
 // Registers through both passes: x5 rows, x6 bytes from row to row, x7 rows
-// per tile, x8 first row of the tile, x9 +inf's bits, x10 rows in the tile,
-// x11 the tile's first row, x12 columns done in the tile, x15 the block's
-// first column, x4 the pass (0 fast, 1 exact), x2 -0.0's bits from the end of
-// the fast pass.
+// per tile in the fast pass and -0.0's bits after it, x8 first row of the
+// tile, x9 +inf's bits, x10 rows in the tile, x11 the tile's first row, x12
+// columns done in the tile, x15 the block's first column, x4 the pass (FAST,
+// EXACT_REDO, EXACT_ALL), x2 1 when IOC is to be set again on return.
 
-// Bytes of rows per tile: an eighth of the first-level data cache.
-.set TILE_BYTES, 16384
+// Bytes of rows per tile: half the first-level data cache ...
+.set TILE_BYTES, 65536
+// ... and an eighth of it for a matrix of more than BIG_MATRIX_BYTES, which
+// comes from memory and is read faster in short tiles.
+.set SMALL_TILE_BYTES, 16384
+.set BIG_MATRIX_BYTES, 16777216
 // Fewest rows in a tile, for rows wider than TILE_BYTES.
 .set MIN_TILE_ROWS, 8
 // Below this many elements of the matrix the exact pass alone is quicker than
@@ -241,7 +256,12 @@ _nanmin_cols_f64:
     udiv    x5, x5, x4
     add     x5, x5, #1              // x5 = rows
     lsl     x6, x4, #3              // x6 = bytes from one row to the next
+    mul     x16, x5, x6             // bytes the matrix spans, about
+    mov     x17, #BIG_MATRIX_BYTES
     mov     x7, #TILE_BYTES
+    mov     x15, #SMALL_TILE_BYTES
+    cmp     x16, x17
+    csel    x7, x15, x7, hi
     udiv    x7, x7, x6
     mov     x16, #MIN_TILE_ROWS
     cmp     x7, x16

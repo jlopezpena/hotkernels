@@ -46,7 +46,14 @@ The naive C carries 32 columns at once, a row at a time, which keeps bottleneck'
 
 ## 6. Tiles of 64 KB
 
-- **Idea:** the other direction from attempt 5, against it.
+- **Idea:** the other direction from attempt 5, against attempt 4's 32 KB (run before attempt 5 was committed).
 - **check:** pass
 - **compare:** significantly slower, 0.993x [0.990 – 0.996], load average 3 to 15: C-ordered 64 columns 1.04x to 1.05x from 65,536 to 1,048,576 but 0.90x from 4,194,304.
 - **Kept:** no
+
+## 7. Tiles of 64 KB for a matrix of up to 16 MB, 16 KB beyond
+
+- **Idea:** attempts 5 and 6 say the second-level cache wants long tiles and memory short ones: choose by the bytes the matrix spans.
+- **check:** pass
+- **compare:** significantly faster, 1.010x [1.007 – 1.012], load average 3 to 13. C-ordered 64 columns 1.09x to 1.12x from 16,384 to 262,144 elements; the rest unchanged.
+- **Kept:** yes
