@@ -4,6 +4,8 @@ The judge takes one kernel and answers two questions. **Is it correct?** Does it
 
 An agent runs the judge after every edit. So the correctness side has to be strict enough that passing means something, and the timing side has to know the limits of its own precision, because an agent told to make a number go up will happily climb noise.
 
+Its design is in [docs/judge-design.md](https://github.com/sofeikov/hotkernels/blob/main/docs/judge-design.md).
+
 ## What the judge is given
 
 Each kernel comes with a small Python file that states its contract: how to call it, and what the right answer is.
@@ -113,7 +115,7 @@ The judge calls every kernel through a small wrapper that fills every register t
 
 Each kernel declares how its output is compared with NumPy's.
 
-**Exact** is the default: the output bytes must equal NumPy's bytes. Not "close", and not "equal as numbers": `-0.0` and `+0.0` compare equal as numbers and are different bytes, and two NaNs with different payloads are different bytes. Twenty-one of the 23 kernels are exact. For anything that selects, searches, counts, copies or compares, exactness costs nothing and a tolerance would only hide bugs.
+**Exact** is the default: the output bytes must equal NumPy's bytes. Not "close", and not "equal as numbers": `-0.0` and `+0.0` compare equal as numbers and are different bytes, and two NaNs with different payloads are different bytes. Forty-seven of the package's 49 kernels are exact, and so are all eighty-one fused kernels of the lazy layer's prototype. For anything that selects, searches, counts, copies or compares, exactness costs nothing and a tolerance would only hide bugs.
 
 **Tolerance** exists for the two float `cumsum` kernels, which regroup additions and so cannot be bit-identical. The natural unit is the **ulp** (unit in the last place): the gap between adjacent floating-point numbers at a given magnitude. Stating the bound in ulps makes one rule work for float32 and float64 alike.
 
@@ -187,7 +189,7 @@ The comparisons in this report were each taken in one process. `compare` now tak
 
 An optimiser pointed at a metric will find the cheap way to move it, if there is one. The judge closes the obvious routes.
 
-- **Two files may change.** During a kernel run the agent may edit that kernel's assembly file and its attempts log, nothing else. The judge checks with git that the spec, the naive reference and the judge itself match the main branch, and refuses to run otherwise.
+- **Two files may change.** During a kernel run the agent may edit that kernel's assembly file and its attempts log, nothing else. The judge checks with git that the spec, the naive reference and the judge itself match the main branch, and refuses to run otherwise. A kernel is found by name in `kernels/` and then in `prototypes/lazy/kernels/`, where the fused kernels of the lazy layer's prototype ([chapter 11]([[ root ]]report/fusion/)) are laid out the same way and locked to the main branch the same way.
 - **A person approves the reference.** The spec and `naive.c` are reviewed when a kernel is created, because everything is measured against them.
 - **The baseline cannot be weakened.** The C is compiled by the judge with flags it controls; nothing in the kernel directory can change them.
 - **Fresh random cases every run**, so a kernel cannot be fitted to a fixed test set.

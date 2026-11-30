@@ -1,4 +1,4 @@
-// The fourteen fused kernels written by hand, alone, by size.
+// The first fourteen fused kernels written by hand, alone, by size.
 //
 // One line per kernel: how many times faster than NumPy's passes it computes
 // its expression, at 4,096, 65,536, 1,048,576 and 16,777,216 elements,
@@ -7,10 +7,12 @@
 // reference over all of the judge's sizes.
 //
 // Data: the table in docs/lazy-fusion-design.md, "The kernels written by hand,
-// alone", from `uv run judge run <kernel> --unlocked` on an Apple M1 Pro,
-// NumPy 2.5.5. The NumPy side is the spec's oracle called from Python, the
-// expression as a program writes it. What each kernel computes is the table in
-// "Fourteen written by hand". The numbers are copied by a script that reads the
+// alone", from `uv run judge run <kernel>` on an Apple M1 Pro, NumPy 2.5.5,
+// taken with `--unlocked` before the kernels' specs were on main. The NumPy
+// side is the spec's oracle called from Python, the expression as a program
+// writes it. What each kernel computes is the table in "Fifteen written by
+// hand". The fifteenth, fuse_where_le_f64, is not in that table of timings and
+// not in this figure; its figures are in its own attempts.md. The numbers are copied by a script that reads the
 // document; nothing was timed for this figure.
 //
 // Each KERNELS row: name, operations, speedup at the four sizes, over naive C.

@@ -196,6 +196,7 @@ Two things were found by looking and changed:
 - **Whether a file of thousands of lines should be shown whole.** It is.
 - **The fold constant, and the four inputs above which a folded group's inputs are one pill.** Chosen by looking at three programs.
 - **A second direction.** The layout runs downwards, as code reads. A wide screen has more room across; left to right is one option of the library and was not tried.
+- **What fusion did.** With `fuse.enable()` the page draws the graphs as they were written. Which operations a program of kernels computed together, and which were given up, it does not show; that is [issue 312](https://github.com/sofeikov/hotkernels/issues/312) ([lazy-fusion-design.md](lazy-fusion-design.md#what-is-open-in-the-layer-and-is-not-fusion)).
 - **Whether a notebook should get the page in a frame under the cell.** The prototype's objects have the method a notebook looks for; it was not tried in one.
 
 ## Not examined

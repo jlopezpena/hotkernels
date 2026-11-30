@@ -8,7 +8,7 @@ This document has the measurements that decision needs, taken on an Intel Core i
 
 > **Open.** Should the lazy layer have an inexact kind?
 >
-> **Recommended: no, not in the layer.** If the gain is wanted, it belongs in the package, as loops for NumPy's own `np.cos`, `np.sin` and the others installed only with `install(inexact=True)`, which the lazy layer then inherits unchanged. Measured below: such loops alone, with no graph, make pvlib's solar position 2.17x; fusion then adds what it adds now, 1.05x, for 2.27x; and computing `cos` inside a kernel would add at most about 4% more.
+> **Recommended: no, not in the layer.** If the gain is wanted, it belongs in the package, as loops for NumPy's own `np.cos`, `np.sin` and the others installed only with `install(inexact=True)`, which the lazy layer then inherits unchanged. Measured below: such loops alone, with no graph, make pvlib's solar position 2.17x; fusion then added 1.05x in that take, for 2.27x; and computing `cos` inside a kernel would add at most about 4% more.
 >
 > What that recommendation leaves open, for a design of the package's: whether a loop may call the platform's vector library (glibc's `libmvec`, Accelerate's vForce on macOS), which a judged kernel may not; the tolerance in units in the last place; and whether powers by a whole number may be repeated multiplication.
 
@@ -17,7 +17,7 @@ This document has the measurements that decision needs, taken on an Intel Core i
 - **NumPy computes these functions one element at a time here, by glibc's scalar functions.** NumPy 2.5.5 finds x86-64-v3 and no AVX-512 on this processor, and its float64 `cos`, `sin`, `tan`, `exp`, `cbrt`, `arctan2`, `hypot` and `power` gave the bits of a plain C loop over glibc's `cos` and the others on every element the five programs hand them. In the programs they take 2.3 to 15.5 ns an element.
 - **glibc's vector functions take 0.5 to 4.7 ns an element on the same arguments, and differ from NumPy's on 15% to 64% of them.** The largest difference is 4 units in the last place (ULP) for `cos`, `sin`, `cbrt` and `arctan2`, 1 for `pow` and `hypot`. A power by a whole number as repeated multiplication takes 0.56 ns an element where NumPy's `pow` takes 6.9 ns, and is 3 to 5 ULP from it on a third to a half of the elements.
 - **Inexact is not rare.** It is not a matter of a few hard cases: a vector `cos` gives another last bit than NumPy's for two elements in three of pvlib's.
-- **The gain is the library's, not fusion's.** With NumPy's own loops for these functions replaced by glibc's vector functions process-wide, an experiment outside the repository, pvlib's eager program is 2.17x, and fused 2.27x, of NumPy as it is: fusion adds the 1.05x it adds today. scikit-image's colour difference is 1.42x eagerly and 1.65x fused, prysm's wavefront 1.12x and 1.29x. Astropy's models lose, 0.74x eagerly and 1.07x fused, because glibc's vector `pow` is slower than its scalar one on their fractional exponents.
+- **The gain is the library's, not fusion's.** With NumPy's own loops for these functions replaced by glibc's vector functions process-wide, an experiment outside the repository, pvlib's eager program is 2.17x, and fused 2.27x, of NumPy as it is: in that take fusion added 1.05x on top of the vector loops, and 1.04x without them. With the nine issues of [lazy-codebases-findings.md](lazy-codebases-findings.md#the-nine-together) built, fusion alone gives pvlib 1.10x; the vector loops and fusion together were not taken again with them. scikit-image's colour difference is 1.42x eagerly and 1.65x fused, prysm's wavefront 1.12x and 1.29x. Astropy's models lose, 0.74x eagerly and 1.07x fused, because glibc's vector `pow` is slower than its scalar one on their fractional exponents.
 - **Inside an expression it would add little more.** With the library calls at the vector figure, what is left of them that fusion could take, their passes over memory, is 174 ms of pvlib's fused 1,419 ms, 16 ms of scikit-image's 265 ms, 45 ms of prysm's 349 ms.
 - **In the layer it would break the layer's rule and the tools' check.** The layer gives NumPy's bits, and every tool compares the fused run with the eager program bit for bit. A loop of the package's changes both alike; a kernel of the layer's changes one.
 - **`np.radians` and `np.degrees` are exact, and built.** NumPy's loop for each is one multiplication by a folded constant; a kernel's product by the same float64 had the bits on 100 million values of every class. Each is now `mul` of its operand and the constant in both readers of expressions. pvlib's fused run computes 66 more nodes inside a program and writes 0.55 GB less, and is level in time: the conversions were 75 ms of NumPy's 2.7 s.
@@ -72,7 +72,7 @@ Each program was run lazily, node by node, and at every call of one of these fun
 
 ### The programs with every such call at the vector figure
 
-Each program run as it is, eagerly and fused, with NumPy's loops and then with glibc's vector functions in place of NumPy's float64 loops of `cos`, `sin`, `tan`, `exp`, `log`, `cbrt`, `arctan2`, `hypot` and `power` (a whole exponent of 3 to 16 by repeated multiplication), the four ways in turn, the quickest of 7 rounds, milliseconds:
+Each program run as it is, eagerly and fused, with NumPy's loops and then with glibc's vector functions in place of NumPy's float64 loops of `cos`, `sin`, `tan`, `exp`, `log`, `cbrt`, `arctan2`, `hypot` and `power` (a whole exponent of 3 to 16 by repeated multiplication), the four ways in turn, the quickest of 7 rounds. NumPy is the program with nothing installed; the fused ways are through `fuse.enable()`, and so with the kernels installed. The scripts' record does not say whether the eager vector-loop run had `install()` in effect; it serves almost no call of these four programs (the eager program under `install()` is within 2% of NumPy on each, [lazy-codebases-findings.md](lazy-codebases-findings.md#what-was-measured)), so the eager figures stand for the eager program under `install()` as well. Milliseconds:
 
 | Program | NumPy | Fused | Vector loops, eager | Vector loops, fused | Fused against NumPy | Vector, eager, against NumPy | Vector, fused, against NumPy |
 |---|---|---|---|---|---|---|---|
@@ -81,7 +81,7 @@ Each program run as it is, eagerly and fused, with NumPy's loops and then with g
 | `prysm_zernike` | 416.52 | 380.71 | 370.40 | 322.57 | 1.09x | 1.12x | 1.29x |
 | `astropy_models` | 207.13 | 180.35 | 279.84 | 192.75 | 1.15x | 0.74x | 1.07x |
 
-The same with one group of functions replaced at a time, in four later takes at higher load, each a row of its own take:
+The same with one group of functions replaced at a time, in four later takes at higher load, each a row of its own take, its eager and fused ways run as in the table above:
 
 | Replaced | `pvlib_solar` eager, fused | `skimage_delta_e` | `prysm_zernike` | `astropy_models` |
 |---|---|---|---|---|

@@ -1,12 +1,14 @@
-// The twenty-six programs of the corpus, each run four ways.
+// The twenty-six programs of the corpus that run eagerly, each run four ways.
+// (The corpus has twenty-seven; monitor runs with the stand-in only.)
 //
 // One row per program. The filled dot is the fused run with hotkernels
 // installed, against the program on plain NumPy: the figure the lazy layer is
 // judged by. The ring is the eager program with the same kernels installed,
 // what the package gives with no graph. The segment between them is what the
 // graph adds, green where the fused run is ahead by 3% or more and red where
-// it is behind by as much. A diamond, at the large size only, is the fused run
-// with nothing installed. Selecting a row shows the program's four times, how
+// it is behind by as much. A diamond, at the large size only and drawn only when
+// asked for, is the fused run with nothing installed: a secondary figure, since
+// the layer is used with the kernels installed. Selecting a row shows the program's four times, how
 // the lazy and the fused run split into building, planning and computing, and
 // what its graphs were.
 //

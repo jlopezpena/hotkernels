@@ -1,10 +1,13 @@
 """The programs fusion is studied on: each can be run with NumPy or with the lazy stand-in for it.
 
-Twenty-six programs. Three are this directory's examples, three are
-published benchmarks copied unchanged into `vendor/`, and the rest are every
-program the repository times with and without `hotkernels.install()`: the
-ten applications of `delivery/apps/` (the three Veros routines count one
-each) and the nine workloads of `delivery/workloads/`. A program is run by
+Twenty-seven programs, twenty-six of which run eagerly as well and are timed
+four ways. Three are this directory's examples, three are published
+benchmarks copied unchanged into `vendor/`, and the rest are every program
+the repository times with and without `hotkernels.install()`: the ten
+applications of `delivery/apps/` (the three Veros routines count one each)
+and the nine workloads of `delivery/workloads/`. One of the examples,
+`monitor`, calls `gather()` itself and so runs with the stand-in only
+(`eager=False`); the timing tools pass over it. A program is run by
 `Program.run(np, inputs)`: with the real `numpy` module it is the eager
 program, and with the stand-in every `np` in it is the stand-in, which is
 the one line a user would change.

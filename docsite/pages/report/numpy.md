@@ -65,7 +65,7 @@ Call the ratio of NumPy's time to naive C's time the **gap**. A gap of 4x means 
 
 ## What the survey found
 
-Sixty-one variants were timed: each candidate operation at the element types and input shapes people use. The result, in one sentence: **most of the operations people assume are optimised are slower than a naive loop, and the ones NumPy has optimised are superb.**
+Sixty-one variants were timed: each candidate operation at the element types and input shapes people use. The survey's design is in [docs/survey-design.md](https://github.com/sofeikov/hotkernels/blob/main/docs/survey-design.md). The result, in one sentence: **most of the operations people assume are optimised are slower than a naive loop, and the ones NumPy has optimised are superb.**
 
 | Operation | Gap | ns per element at 1M: NumPy / naive C | Does the compiler vectorise the C? |
 |---|---|---|---|
@@ -146,7 +146,7 @@ Simple elementwise arithmetic is not worth writing by hand; the compiler is alre
 
 ## The shortlist
 
-The survey ended with a ranked list. Every candidate on it was tried; none was dropped in advance, and the judge decided the outcome of each.
+The survey ended with a ranked list. Every candidate on it was tried; none was dropped in advance, and the judge decided the outcome of each. A second list, drawn from the NumPy calls of a program in use, is in [docs/second-shortlist-design.md](https://github.com/sofeikov/hotkernels/blob/main/docs/second-shortlist-design.md).
 
 | # | Candidate | The technique a compiler will not find |
 |---|---|---|
