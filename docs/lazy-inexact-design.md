@@ -10,7 +10,7 @@ This document has the measurements that decision needs, taken on an Intel Core i
 >
 > **Recommended: no, not in the layer.** If the gain is wanted, it belongs in the package, as loops for NumPy's own `np.cos`, `np.sin` and the others installed only with `install(inexact=True)`, which the lazy layer then inherits unchanged. Measured below: such loops alone, with no graph, make pvlib's solar position 2.17x; fusion then adds what it adds now, 1.05x, for 2.27x; and computing `cos` inside a kernel would add at most about 4% more.
 >
-> What that recommendation leaves open, for a design of the package's: whether a loop may call the platform's vector library (glibc's `libmvec`), which a judged kernel may not; the tolerance in units in the last place; and whether powers by a whole number may be repeated multiplication.
+> What that recommendation leaves open, for a design of the package's: whether a loop may call the platform's vector library (glibc's `libmvec`, Accelerate's vForce on macOS), which a judged kernel may not; the tolerance in units in the last place; and whether powers by a whole number may be repeated multiplication.
 
 ## Summary
 
@@ -170,7 +170,33 @@ NaN and infinities where NumPy has them, as the judge's tolerance mode requires.
 
 ### ARM64
 
-There is no ARM64 machine here, and nothing above was measured on one. macOS has no `libmvec`; its vector functions are Accelerate's (`vvcos` and the others), with their own errors. Whether NumPy has vector loops of its own for these functions on Apple's processors was not checked.
+Everything above was measured on x86-64. The same questions were then asked on an Apple M1 Pro under macOS, NumPy 2.5.5, CPython 3.13, by experiments outside the repository written as the x86-64 ones were. macOS has no `libmvec`. Its vector functions are Accelerate's vForce (`vvcos`, `vvsin`, `vvexp`, `vvcbrt`, `vvatan2`, `vvpow` and others), which take an array and a count.
+
+**NumPy computes these functions one element at a time there too.** Its float64 `cos`, `sin`, `exp`, `cbrt`, `arctan2` and `power` gave the bits of a C loop over macOS's scalar functions on every element tried. On a million arguments in each function's range from the programs (nanoseconds an element, the quickest of 5):
+
+| Function | Arguments | NumPy | libm, scalar | vForce | vForce: largest ULP, share differing |
+|---|---|---|---|---|---|
+| `np.cos` | slowly changing, -4,058 and up, as pvlib's | 3.23 | 3.17 | 1.24 | 3, 63% |
+| `np.cos` | -22 to 22, at random | 8.13 | 8.10 | 1.24 | 3, 64% |
+| `np.sin` | -22 to 22, at random | 8.00 | 7.94 | 1.14 | 3, 63% |
+| `np.exp` | -121 to 0 | 2.57 | 2.41 | 1.48 | 1, 26% |
+| `np.cbrt` | 0.009 to 1 | 2.58 | 2.43 | 2.33 | 2, 41% |
+| `np.arctan2` | -1 to 1 | 25.51 | 25.27 | 2.55 | 1, 26% |
+| `x ** 2.4` | 0.09 to 1 | 7.63 | 7.85 | 4.04 | 1, 26% |
+
+**The programs with vForce in place of NumPy's loops.** A small extension put vForce's functions in place of NumPy's float64 loops of `cos`, `sin`, `tan`, `exp`, `log`, `cbrt`, `arctan2` and `power` through `PyUFunc_ReplaceLoopBySignature`, for contiguous operands, and swapped them in and out between runs. A whole exponent of 3 to 16 was repeated multiplication. A power by a single exponent that is not a whole number stayed NumPy's, because `vvpow` takes an array of exponents. The four ways in turn, the quickest of 7 rounds, the fused ways with the kernels installed, milliseconds:
+
+| Program | NumPy | Fused | vForce, eager | vForce, fused | Fused against NumPy | vForce, eager, against NumPy | vForce, fused, against NumPy |
+|---|---|---|---|---|---|---|---|
+| `pvlib_solar` | 1,983.88 | 1,875.36 | 1,142.23 | 1,005.96 | 1.06x | 1.74x | 1.97x |
+| `prysm_zernike` | 262.43 | 241.46 | 198.29 | 176.67 | 1.09x | 1.32x | 1.49x |
+| `skimage_delta_e` | 275.71 | 254.05 | 236.63 | 214.96 | 1.09x | 1.17x | 1.28x |
+| `astropy_models` | 147.83 | 128.91 | 139.01 | 119.53 | 1.15x | 1.06x | 1.24x |
+
+- **The same shape as on x86-64, smaller for pvlib and larger for prysm.** pvlib is 1.74x eagerly against 2.17x with glibc's vector functions. On this machine NumPy's own `cos` on pvlib's slowly changing arguments is already 3.2 ns an element, and vForce takes 1.2 ns whatever the arguments. prysm is 1.32x against 1.12x.
+- **Astropy's models do not lose here,** 1.06x eagerly where x86-64 had 0.74x: their fractional exponents are single numbers and stayed NumPy's.
+- **vForce raises a flag NumPy does not report.** `vvatan2` raises the invalid-operation flag for `(0, 0)` and `(0, -0)`, and NumPy then warns "invalid value encountered in arctan2" on prysm's program, which it does not do with its own loop. The values are NumPy's. A loop of the package's on vForce would have to clear the flags it raised, or check for these arguments.
+- **What the recommendation says holds here.** The gain is the library's: fusion adds 1.10x to 1.16x on top of it, as it adds 1.06x to 1.15x without it. The open questions are the same, with Accelerate in place of `libmvec`, and the tolerance would be per platform: vForce's largest differences are 1 to 3 ULP where glibc's are 1 to 4.
 
 ### What it does to the tools
 
@@ -230,6 +256,6 @@ So it waits for issue 316, with the proof above.
 ## What is open
 
 - **The decision above,** the user's.
-- **Whether glibc's vector functions raise NumPy's flags for the same elements,** not checked.
+- **Whether glibc's vector functions raise NumPy's flags for the same elements,** not checked. Accelerate's do not: `vvatan2` raises the invalid-operation flag for `(0, 0)` ([ARM64](#arm64)).
 - **Why Astropy's eager and fused runs differ under the vector loops,** when they agree under NumPy's: not traced. It says that some call reaches NumPy by two roads that give one result only with glibc's scalar functions, which no test holds on another library.
-- **ARM64,** for want of the machine.
+- **ARM64:** measured ([ARM64](#arm64)). Whether the eager and the fused run agree bit for bit under vForce, as three of the four did under glibc's functions, was not checked.

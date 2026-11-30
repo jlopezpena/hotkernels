@@ -459,6 +459,7 @@ What the fused run did, which does not move from take to take:
 | `prysm_zernike` | 1.09x | 1.12x | 1.29x | about 1.36x |
 | `astropy_models` | 1.15x | 0.74x | 1.07x | |
 
+- **On an Apple M1 Pro, with Accelerate's vForce in place of NumPy's loops,** the same experiment gives pvlib 1.74x eagerly and 1.97x fused, prysm 1.32x and 1.49x, scikit-image 1.17x and 1.28x, Astropy 1.06x and 1.24x. NumPy is libm's scalar functions there too, and vForce's `atan2` raises a flag NumPy's loop does not ([the design's ARM64 section](lazy-inexact-design.md#arm64)).
 - **The gain is the library's and not fusion's,** so the design recommends no inexact kind in the layer, whose rule and whose tools' comparison it would break, and loops of the package's under `install(inexact=True)` if the gain is wanted. Astropy loses by glibc's vector `pow` on its fractional exponents.
 - **Built, since they need no decision:** `np.radians`, `np.degrees`, `np.deg2rad` and `np.rad2deg` are `mul` of their operand and NumPy's constant, with NumPy's bits on 100 million values. pvlib computes 66 more nodes inside a program and writes 0.55 GB less; in time it is level, at load averages of 3.5 to 5.6, where the conversions weigh at most 2.5%.
 - **Shown and not built:** `x % 1.0` has the bits of `x - np.floor(x)` on every value tried, but needs a `floor` the kernels do not have, and perlin-numpy's `grid % 1` is on an array the module declines for its layout.
