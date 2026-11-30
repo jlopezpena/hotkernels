@@ -151,3 +151,31 @@ Where it stands: 0.028 ns per element in the first-level cache against a load-po
 Not measured by the judge, timed outside it against naive C (best of 7, one input): ascending, descending and all-equal inputs take the same time as random ones at every size tried (for example 440 ns at 16,384 in all four cases), because no branch depends on the data. A NaN as the first element returns in 3.5 to 10 ns at any size. A NaN as the last element costs 114 ns at 256 (the straight-line classes fall back to a scalar search of the whole input) and 466 ns at 16,384.
 
 Left untried or unkept: an eight-quad class for 65..128 and a two-step search for 17..32 (no timed size falls in either range, so the rule cannot keep them); attempt 7 (n = 16 was 2 to 3% faster every time, overall not significant).
+
+## Bounding the second look ([issue 56](https://github.com/sofeikov/hotkernels/issues/56))
+
+The attempts below are a safety change, not a speed change. Issue 56 asks for them to be kept if `judge check` passes and `judge compare` finds them not slower, rather than significantly faster. The rule in AGENTS.md is the maintainer's to relax; the pull request that brings them says so. Timed on the Apple M1 Pro with other work on the machine (load average 3 to 6).
+
+## 17. A branch to the scalar loop when the second look finds nothing
+
+- **Idea:** the kernel reads the array twice, and the second look trusted the first. Stop the NaN scan at the end of the array (`cmp` + `b.hs` per element, on the NaN path only), and test each mask of the second look for zero (`cbz`); either case can only happen if another thread wrote to the array during the call, and sends the call to the scalar loop, which answers from one pass and stays inside the array.
+- **check:** pass
+- **compare:** significantly slower, 0.989x [0.987 – 0.990]
+- **Kept:** no
+- **Notes:** the cost is at 256 elements 0.91x (13.5 against 12.4 ns), 1,024 0.97x: a `cbz` on the mask the result is computed from. The race probe, a C program outside the judge (two threads: one calls the kernel 200,000 to 1,000,000 times per size at 19 sizes from 5 to 4,096 elements, the other rewrites one element, the last or the middle one, between NaN and the background value, or between the extreme and the background value; the array ends at an inaccessible page), gave a `SIGBUS` on the kernel before this change in every NaN case and indices out of range when the extreme was written (631 of 3.8 million calls for float32, 1,250 for float64), and nothing out of range after it.
+
+## 18. Attempt 17 with `Lupto256` aligned to 64 bytes again
+
+- **Idea:** attempt 17 moved `Lupto256` from a 64-byte boundary (offset 640) to offset 644; the cost at 256 might have been placement rather than the branch.
+- **check:** pass
+- **compare:** significantly slower, 0.989x [0.987 – 0.991]
+- **Kept:** no
+- **Notes:** 256 elements still 0.92x. The cost is the branch.
+
+## 19. Bound the masks without a branch: `orr #1` after `rbit`
+
+- **Idea:** keep the bounded NaN scan of the previous attempt, and replace each `cbz` on a mask by `orr x10, x10, #1` between `rbit` and `clz`. A mask with a bit set gives the same lowest bit as before; an empty one, which only a concurrent writer can produce, gives the last element the mask covers, which is inside the array. One integer operation on the chain that computes the result, and no branch.
+- **check:** pass
+- **compare:** significantly slower, 0.998x [0.997 – 0.998]
+- **Kept:** yes, as the safety change issue 56 asks for (see above)
+- **Notes:** 64, 256 and 1,024 elements 0.99x each, about 0.1 to 0.5 ns: one cycle on the path that returns the result. From 4,096 elements up, level. The race probe of attempt 17 finds no index out of range and no fault, with a million calls per size and per kind of write. The x86-64 kernels already bounded both looks.

@@ -1,6 +1,6 @@
 # Delivery: the binding and `install()`
 
-This began as a proposal and is now implemented: the package is in [`hotkernels/`](../hotkernels) and its tests in [`delivery/`](../delivery). Where the building departed from the proposal, [What changed in the building](#what-changed-in-the-building) says so, and [Status](#status) holds the result against the exit criterion. The rest of the text stands as proposed.
+This began as a proposal and is now implemented: the package is in [`hotkernels/`](../hotkernels) and its tests in [`delivery/`](../delivery). Where the building departed from the proposal, [What changed in the building](#what-changed-in-the-building) says so, and [Status](#status) holds the result against the exit criterion. The rest of the text stands as proposed, and its kernel counts (22 or 23 kernels, 21 of 23 installed) are those of the time; the [README](../README.md) has the present ones.
 
 It details the second half of phase 3 of [core-design.md](core-design.md). The first half produced 22 kernels that the judge finds correct and faster than NumPy ([kernel-findings.md](kernel-findings.md)). None of them can be called from Python. This document proposes how they reach unmodified NumPy code: the binding, `install()`, `report()`, and how all of it is tested.
 
@@ -57,7 +57,7 @@ Three rows are well below the judge's figure. The mask kernels pay for a buffer 
 
 | Proposed | Built | Why |
 |---|---|---|
-| The type slot inherits NumPy's behaviour and serves every call | It takes the interpreter lock, and leaves runs under 128 elements to NumPy | The lock is needed because the kernels are not safe against a writer ([issue 9]({I}9)). Taking it costs about 40 ns per call, measured: `x.argmax()` on 16 float32 elements went from 174 ns to 210 ns with the kernel, and a row of 16 under `axis=1` from 10 ns to 45 ns. The kernel breaks even at 96 to 128 elements. Short calls without an axis are served by the function hook and, since [issue 17](https://github.com/sofeikov/kernel-arena/issues/17), the method hook, which already hold the lock |
+| The type slot inherits NumPy's behaviour and serves every call | It takes the interpreter lock, and leaves runs under 128 elements to NumPy | The lock was taken because the kernels were not safe against a writer ([issue 9]({I}9)); since [issue 56]({I}56) they are, on both architectures, and the hook takes it all the same until a change of its own releases it. Taking it costs about 40 ns per call, measured: `x.argmax()` on 16 float32 elements went from 174 ns to 210 ns with the kernel, and a row of 16 under `axis=1` from 10 ns to 45 ns. The kernel breaks even at 96 to 128 elements. Short calls without an axis are served by the function hook and, since [issue 17](https://github.com/sofeikov/kernel-arena/issues/17), the method hook, which already hold the lock |
 | Counters are atomic | They are atomic objects updated by a separate load and store | An atomic add cost more than the rest of a fallback. Two threads counting the same thing at once can lose a count; `report()` is statistics, and the self-test at install runs on one thread |
 | The indexing hook calls `PyType_Modified` | It does not | Nothing CPython caches depends on the two pointers. And CPython stops caching attribute lookups for a type that has been modified a thousand times, which a test that installs repeatedly reaches |
 | One set of checks, shared | The same, with each hook's work kept out of line | The compiler folded the work of taking a kernel into the hook, so every index operation saved twelve registers and reserved the scratch buffer before its first test: 2 to 4 ns. Out of line, the indexing hook is nine instructions |
@@ -83,7 +83,7 @@ Not built, and recorded as issues:
 | Free-threaded Python | [21](https://github.com/sofeikov/kernel-arena/issues/21) |
 | A case with repeated test values in the `isin_i64` spec, since the binding pads with repeats. Done: the spec has value classes that pad the set the way the binding does | [22](https://github.com/sofeikov/kernel-arena/issues/22) |
 
-Open before this work and still open: in-place float `cumsum` ([7](https://github.com/sofeikov/kernel-arena/issues/7); in-place `clip` is now served through a buffer of the binding's, [clip-in-place-design.md](clip-in-place-design.md), and in-place int64 `cumsum` by the kernel itself, which is right in place, [238](https://github.com/sofeikov/hotkernels/issues/238)), mask bytes other than 0 or 1 in the kernels themselves ([8](https://github.com/sofeikov/kernel-arena/issues/8)), the kernels' safety against a writer during `argmax` (found in [9](https://github.com/sofeikov/kernel-arena/issues/9), now [56](https://github.com/sofeikov/kernel-arena/issues/56)), and whether float `cumsum` may be non-monotonic at all ([10](https://github.com/sofeikov/kernel-arena/issues/10)). The binding screens for each; none is fixed in the kernels.
+Open before this work and still open: in-place float `cumsum` ([7](https://github.com/sofeikov/kernel-arena/issues/7); in-place `clip` is now served through a buffer of the binding's, [clip-in-place-design.md](clip-in-place-design.md), and in-place int64 `cumsum` by the kernel itself, which is right in place, [238](https://github.com/sofeikov/hotkernels/issues/238)), mask bytes other than 0 or 1 in the kernels themselves ([8](https://github.com/sofeikov/kernel-arena/issues/8)), and whether float `cumsum` may be non-monotonic at all ([10](https://github.com/sofeikov/kernel-arena/issues/10)). The binding screens for each; none is fixed in the kernels. The kernels' safety against a writer during `argmax`, found in [9](https://github.com/sofeikov/kernel-arena/issues/9), was open then too and is fixed in the kernels since [56](https://github.com/sofeikov/kernel-arena/issues/56).
 
 ## What the user gets
 
@@ -112,18 +112,21 @@ Rules:
 `print(hotkernels.report())` after running a script, as an illustration of the layout:
 
 ```
-hotkernels: installed, 21 of 23 kernels (ARM64, NumPy 2.5.5)
+hotkernels 0.4.0: installed, 47 of 49 kernels (NumPy 2.5.5)
 
-NumPy call          Elements   Kernel       Result   Kernel calls   Left to NumPy
-np.argmax           float32    assembly     exact          10,412               0
-np.clip             float64    assembly     exact           2,000              17
-x[mask]             float64    assembly     exact             640           1,203
-x.astype(float32)   uint8      C            exact              12               0
-np.cumsum           float64    assembly     within tolerance: not installed, needs install(inexact=True)
+NumPy call         Elements Kernel    Result            Kernel calls  Left to NumPy
+np.argmax          float32  assembly  exact                   10,412              0
+np.argmax          float64  assembly  exact                        0
+np.clip            float32  assembly  exact                        0             17
+np.clip            float64  assembly  exact                    2,000
+x[mask]            float32  assembly  exact                        0          1,203
+x[mask]            float64  assembly  exact                      640
+np.cumsum          float64  assembly  within tolerance not installed: needs install(inexact=True)
+x.astype(float32)  uint8    C         exact                       12              0
 ...
 ```
 
-"Left to NumPy" counts calls that reached a hook and did not meet the kernel's conditions. It is how a user finds out that their arrays are strided, or of another type, and that nothing was gained.
+"Left to NumPy" counts calls that reached a hook and did not meet the kernel's conditions. It is counted per NumPy call and shown on that call's first row. It is how a user finds out that their arrays are strided, or of another type, and that nothing was gained. [start.md](../docsite/pages/start.md) ("See what it did") has the full sample and what each row means.
 
 ## What was verified
 
@@ -356,7 +359,7 @@ Review of the ARM64 kernels found inputs where a kernel is wrong, or unsafe, and
 ### Threads
 
 - **The inner-loop hook inherits NumPy's behaviour.** The kernel runs where NumPy's loop ran, with the lock held or released as NumPy decided.
-- **The type-slot hook takes the lock.** NumPy releases it around `argmax`, and the kernels are not safe against a writer; see the table above.
+- **The type-slot hook takes the lock.** NumPy releases it around `argmax`. It was taken because the kernels were not safe against a writer; they are since issue 56, and the hook keeps it until a change of its own releases it. See the table above.
 - **The other hooks release the interpreter lock above a size threshold**, as NumPy does. A kernel is a pure leaf function and touches no Python object.
 - **Masked assignment keeps the lock**, in all three spellings: `x[mask] = v`, `np.putmask` and `np.copyto(..., where=mask)`. The ARM64 kernel rewrites elements the mask does not select with their own bits ([kernel-findings.md](kernel-findings.md#masked-assignment)). Holding the lock means no other Python thread can write one of them in between. `maskfill_f32`, for float32 and int32, writes only the selected elements on both architectures; it keeps the lock as well, so that the four element types behave alike. It blocks other threads for about 180 µs per million elements.
 - **Free-threaded Python is not supported.** `install()` does nothing there. Changing a shared function pointer while other threads run needs its own design.
@@ -381,7 +384,7 @@ This was open decision 5. The recommendation was to rely on the self-test at ins
 
 | NumPy | Self-test at install | `delivery check` |
 |---|---|---|
-| 2.0.2 | Every hook kept, 21 of 23 kernels installed | 2,462 of 77,481 calls differ: 708 `np.clip`, 1,754 `np.count_nonzero` |
+| 2.0.2 | Every hook kept, 21 of 23 kernels installed (all there were then) | 2,462 of 77,481 calls differ: 708 `np.clip`, 1,754 `np.count_nonzero` |
 | 2.1.0, 2.2.0 | The same | 1,754 differ, all `np.count_nonzero` |
 | 2.3.0 | The same | Pass, also on CPython 3.13.5 |
 | 2.5.5, the newest | The same | Pass, also on CPython 3.14.6 |

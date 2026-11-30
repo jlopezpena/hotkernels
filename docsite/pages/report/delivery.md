@@ -236,12 +236,12 @@ The binding's check is what handles each row today. Fixing the kernels themselve
 
 ## Threads
 
-NumPy releases Python's interpreter lock around long loops so that other threads can run. The binding follows NumPy's lead, with two exceptions forced by kernel properties described earlier:
+NumPy releases Python's interpreter lock around long loops so that other threads can run. The binding follows NumPy's lead, with two exceptions that kernel properties described earlier called for:
 
 - **Inner loop** (`clip`, and `add` and `subtract` on Apple Silicon): the loop runs wherever NumPy's loop ran, lock held or released as NumPy decided.
 - **Function, method, indexing and bottleneck hooks**: release the lock above 8,192 elements, as a kernel is a pure function touching no Python object.
 - **Ufunc call hook**: releases the lock around NumPy's loop above 500 elements, the threshold NumPy itself uses. A loop that needs the Python API is not taken at all.
-- **Type slot (`argmax`)**, the first exception: *takes* the lock, because the kernels read the array twice and are not safe against a concurrent writer.
+- **Type slot (`argmax`)**, the first exception: *takes* the lock. The kernels read the array twice, and were not safe against a concurrent writer when the hook was written. Both looks are bounded now, on both architectures, and the hook keeps the lock until a change of its own releases it.
 - **Masked assignment**, the second, written as `x[mask] = v`, `np.putmask` or `np.copyto(..., where=mask)`: keeps the lock, because the kernel [rewrites unselected elements]([[ root ]]report/selection/#masked-assignment-write-what-you-did-not-change) with their own bits. That blocks other Python threads for about 180 µs per million elements. The float32 and int32 kernel writes only the selected elements, and keeps the lock all the same, so that the four element types behave alike.
 
 Free-threaded Python, which has no such lock, is not supported: `install()` does nothing there and says why.
