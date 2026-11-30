@@ -16,7 +16,7 @@ The approach is the plainest one there is. A **pattern** is a small tree of oper
 - **The C core reads the graph as well as writing it.** The expressions of a computation are read off its nodes in C, by the functions of the Python reader one for one. See [Planning](#planning).
 - **Rows of a few elements are a kernel's as well.** NumPy's loop is called once for each row of an array it cannot walk as one run, which for rows of two or four elements costs several times their arithmetic. A kernel walks such rows as one run or straight through what lies between them, and one operation by itself is then worth a kernel. See [Computing a group](#computing-a-group).
 - **The layer runs as the package is used: with `hotkernels.install()` in effect.** `fuse.enable()` installs the package's single-operation kernels unless told not to, and the figure the layer is judged by is the fused run with them against the program on plain NumPy; beside it stands the eager program with the same kernels, which is what the package gives with no graph. See [The programs, four ways](#the-programs-four-ways).
-- **All twenty-six programs then run within 1% of NumPy's speed or faster, up to 5.1x.** Where a program is expressions on large arrays the gain is fusion's: a cavity flow 2.80x, a weather model's horizontal diffusion 2.36x, an ocean model's equation of state 1.74x, a particle filter 1.43x, isoneutral mixing 1.15x, turbulent kinetic energy 1.13x, a regression 1.10x. Where it is a library's work or single calls on large arrays the gain is the installed kernels', up to 5.1x, which the lazy run keeps to within 4%.
+- **All twenty-six programs then run within 1% of NumPy's speed or faster, up to 5.1x** (within 2% when the tables were taken again in turn, the recurrent network at 0.98x: [The tables taken again in turn](#the-tables-taken-again-in-turn)). Where a program is expressions on large arrays the gain is fusion's: a cavity flow 2.80x, a weather model's horizontal diffusion 2.36x, an ocean model's equation of state 1.74x, a particle filter 1.43x, isoneutral mixing 1.15x, turbulent kinetic energy 1.13x, a regression 1.10x. Where it is a library's work or single calls on large arrays the gain is the installed kernels', up to 5.1x, which the lazy run keeps to within 4%.
 - **Against the eager program with the same kernels the fused run is ahead on seven programs,** by 1.10x to 2.79x, within 3% on fifteen, and behind on four: three on small arrays, at 0.73x, 0.87x and 0.91x, where a call made at once costs 26 to 135 ns over NumPy's own, and one at 0.96x. See [What the measurements show](#what-the-measurements-show).
 - **A kernel the lazy run does not reach is a loss, and one was found.** A plain `ndarray` indexed by a lazy mask is not a call the layer makes, so the package's kernel for `x[mask]` was never asked: the second Mandelbrot program ran 16% behind the eager program with the kernels installed, and runs 1% behind with the arrays `np.mgrid` makes lazy.
 - **What is left is measured, program by program, and what could take it was tried.** A tool splits each fused run into the time in its kernels, the calls NumPy still makes that a kernel could make, and the rest. What a fusion of everything not yet fused could take off, at no cost of its own, is under half a percent of the run for twenty programs and 6% for the two it is largest in. A loop written for each thing that is left says what a kernel for it could do at best, and the two that showed a gain are built. The four programs behind the eager one write no graph, and writing their graphs alone takes longer than the programs do. See [What is left](#what-is-left).
@@ -451,7 +451,7 @@ The argument is per operation, and the judge checks it per kernel.
 
 ## What was measured
 
-Everything below is from an Apple M1 Pro, NumPy 2.5.5, CPython 3.13, with the layer's nodes written by its C core. The kernels' specs are not on `main` yet, so the judge's runs are `--unlocked`. The tables of the programs from that machine were timed one way after another, NumPy's first, by the tool as it then was; [issue 323](https://github.com/sofeikov/hotkernels/issues/323) and [the findings on it](lazy-codebases-findings.md#issue-323-the-ways-timed-in-turn-by-default) have what that can move, and they could not be taken again without the machine.
+Everything below is from an Apple M1 Pro, NumPy 2.5.5, CPython 3.13, with the layer's nodes written by its C core. The kernels' specs are not on `main` yet, so the judge's runs are `--unlocked`. The tables of the programs from that machine were timed one way after another, NumPy's first, by the tool as it then was; [issue 323](https://github.com/sofeikov/hotkernels/issues/323) and [the findings on it](lazy-codebases-findings.md#issue-323-the-ways-timed-in-turn-by-default) have what that can move, and they have since been taken again in turn on the same machine ([The tables taken again in turn](#the-tables-taken-again-in-turn)).
 
 ### The kernels written by hand, alone
 
@@ -651,6 +651,80 @@ make_decision         49152       1    49152         8192         0   40960     
 pandas_filter             0       0        0            0         0       0      0      0       0      0      0       0       0        0.0       0.0
 equalize_hist             8       4        4       262144         0       5      0      0       0      0      0       0       0        0.0       0.0
 ```
+
+### The tables taken again in turn
+
+The tables above were taken one way after another: every run of NumPy's way, then every run of the next. [Issue 323](https://github.com/sofeikov/hotkernels/issues/323) found that order worth several percent on x86-64, and both tools now time the ways in turn, round after round. On the same Apple M1 Pro, with the layer as it is after the ten programs from other codebases and the nine issues they filed (the NEON loops for `np.where(a <= s, b, c)` and for sums along short rows among them), CPython 3.13, the default of each tool, at load averages of 1.7 to 2.2:
+
+`uv run --group apps --group workloads python -m prototypes.lazy.programs.fusion_time --size large`, the quickest of 5 rounds:
+
+```text
+program             NumPy ms installed    lazy ms    build  compute   fused ms    build     plan  compute  vs lazy vs NumPy  vs inst.
+regression             41.96     41.58      42.63     0.26    42.37      35.57    30.83     0.69     4.05    1.20x    1.18x     1.17x
+attention              29.20     29.23      29.08     0.45    28.63      29.33     1.15     0.12    28.06    0.99x    1.00x     1.00x
+perceptron             32.02     25.06      57.01    25.51    31.49      26.73    26.43     0.03     0.27    2.13x    1.20x     0.94x
+char_rnn               31.90     28.40      90.32    45.69    44.63      32.65    32.65     0.00     0.00    2.77x    0.98x     0.87x
+particle_filter       365.67    327.42     333.27    86.04   247.22     255.46   104.20     3.11   148.15    1.30x    1.43x     1.28x
+veros_eos             125.15    128.66     108.03     1.01   107.02      74.47     0.72     0.52    73.23    1.45x    1.68x     1.73x
+veros_isoneutral      221.22    221.20     222.35     8.62   213.74     191.26    20.61     0.94   169.72    1.16x    1.16x     1.16x
+veros_tke             100.72     98.25     100.36    23.50    76.86      87.08    28.79     0.54    57.75    1.15x    1.16x     1.13x
+cavity_flow           158.91    158.62     168.67     7.60   161.07      56.67     7.86     3.00    45.81    2.98x    2.80x     2.80x
+hdiff                  69.78     66.34      68.11     5.82    62.29      29.87     5.77     0.05    24.05    2.28x    2.34x     2.22x
+black_scholes          88.51     88.27      87.87     1.90    85.96      86.37     1.91     0.05    84.41    1.02x    1.02x     1.02x
+trimesh_mesh          176.07    138.28     138.31   138.20     0.11     138.44   138.44     0.00     0.00    1.00x    1.27x     1.00x
+sklearn_metrics       981.12    275.67     281.63   280.25     1.37     280.26   280.26     0.00     0.00    1.00x    3.50x     0.98x
+empyrical_stats      1257.40    328.01     327.53   327.53     0.00     327.80   327.80     0.00     0.00    1.00x    3.84x     1.00x
+skimage_pipeline     1202.46   1126.95    1128.52  1128.52     0.00    1129.56  1129.56     0.00     0.00    1.00x    1.06x     1.00x
+pandas_sales          475.84    445.68     445.51   445.51     0.00     445.97   445.97     0.00     0.00    1.00x    1.07x     1.00x
+astropy_timeseries   1531.33   1346.74    1335.60  1333.70     1.90    1315.94  1315.36     0.07     0.50    1.01x    1.16x     1.02x
+example                44.96      8.51       8.91     4.28     4.63       8.88     7.47     0.01     1.40    1.00x    5.06x     0.96x
+flame                 140.22     87.63     168.42    87.17    81.26      90.58    88.20     0.04     2.34    1.86x    1.55x     0.97x
+azimint_naive         171.39    155.78     170.72     6.98   163.74     155.39   155.39     0.00     0.00    1.10x    1.10x     1.00x
+azimint_hist          122.17     71.25      71.49    71.44     0.05      71.49    71.49     0.00     0.00    1.00x    1.71x     1.00x
+mandelbrot1           149.68    142.23     145.61     1.20   144.40     142.98   142.98     0.00     0.00    1.02x    1.05x     0.99x
+mandelbrot2           162.11    146.47     167.86    23.91   143.94     147.87   147.87     0.00     0.00    1.14x    1.10x     0.99x
+make_decision         144.90     87.61    1364.74  1039.27   325.47     121.08   121.08     0.00     0.00   11.27x    1.20x     0.72x
+pandas_filter         174.29     33.91      33.88    33.88     0.00      33.91    33.91     0.00     0.00    1.00x    5.14x     1.00x
+equalize_hist         141.22    126.43     126.78   126.68     0.10     126.60   126.60     0.00     0.00    1.00x    1.12x     1.00x
+```
+
+`uv run --group apps --group workloads python -m prototypes.lazy.programs.limit --size large`, the quickest of 5 rounds:
+
+```text
+program                NumPy installed     floor     fused  at best       now     left   left of
+                                                                                       fused run
+regression             42.85     40.80     31.86     32.80    1.34x     1.31x     0.93      2.8%
+attention              28.87     28.93     26.84     29.33    1.08x     0.98x     2.49      8.5%
+perceptron             32.25     25.61     20.79     27.28    1.55x     1.18x     6.50     23.8%
+char_rnn               32.54     28.71     22.96     32.76    1.42x     0.99x     9.80     29.9%
+particle_filter       365.39    326.47    255.47    255.06    1.43x     1.43x    -0.40     -0.2%
+veros_eos             126.03    128.98    114.13     74.83    1.10x     1.68x   -39.30    -52.5%
+veros_isoneutral      221.01    221.01    172.28    190.23    1.28x     1.16x    17.95      9.4%
+veros_tke             100.53     98.09     73.31     87.04    1.37x     1.16x    13.73     15.8%
+cavity_flow           158.47    158.01    117.05     56.59    1.35x     2.80x   -60.46   -106.8%
+hdiff                  69.85     66.27     62.31     29.80    1.12x     2.34x   -32.51   -109.1%
+black_scholes          88.36     87.46     84.88     85.56    1.04x     1.03x     0.68      0.8%
+trimesh_mesh          175.26    137.45    137.44    137.14    1.28x     1.28x    -0.30     -0.2%
+sklearn_metrics       978.65    274.91    274.85    279.88    3.56x     3.50x     5.03      1.8%
+empyrical_stats      1261.70    327.40    327.40    326.72    3.85x     3.86x    -0.68     -0.2%
+skimage_pipeline     1194.62   1113.50   1113.50   1114.51    1.07x     1.07x     1.01      0.1%
+pandas_sales          475.07    444.14    444.14    443.48    1.07x     1.07x    -0.66     -0.1%
+astropy_timeseries   1549.53   1342.57   1342.35   1348.54    1.15x     1.15x     6.18      0.5%
+example                49.06     10.79     10.64     11.19    4.61x     4.39x     0.54      4.9%
+flame                 145.81     97.13     87.80     99.97    1.66x     1.46x    12.17     12.2%
+azimint_naive         173.03    156.21    150.67    156.94    1.15x     1.10x     6.27      4.0%
+azimint_hist          122.00     71.11     71.10     71.30    1.72x     1.71x     0.20      0.3%
+mandelbrot1           149.17    141.80    130.24    142.63    1.15x     1.05x    12.40      8.7%
+mandelbrot2           161.46    146.07    145.59    147.12    1.11x     1.10x     1.52      1.0%
+make_decision         142.03     83.67         -    116.01        -     1.22x        -         -
+pandas_filter         174.89     33.99     33.99     33.95    5.15x     5.15x    -0.04     -0.1%
+equalize_hist         141.31    126.46    126.45    126.59    1.12x     1.12x     0.14      0.1%
+```
+
+- **On this processor the order moved little.** The programs fusion gains most on are where they were, within 4%: the cavity flow 2.80x and 2.80x, the horizontal diffusion 2.36x and 2.34x, the equation of state 1.74x and 1.68x, the particle filter 1.43x and 1.43x, isoneutral mixing 1.15x and 1.16x. The programs fusion leaves alone are within 3% of their first take too.
+- **Three are ahead of their first take:** the regression 1.18x where it was 1.10x, the kinetic energy 1.16x where it was 1.13x, the perceptron 1.20x where it was 1.17x. The layer changed between the takes, by the nine issues of the ten programs, so this is not the order alone; which change it was was not traced.
+- **Five programs are behind the eager program with the same kernels by more than 2%,** all on small arrays, as before: `make_decision` 0.72x, the recurrent network 0.87x, the perceptron 0.94x, the example 0.96x, the fractal flame 0.97x.
+- **The tables with nothing installed and at the small sizes were not taken again.** The kernels installed is how the package is used, and the large size is where fusion has anything to gain.
 
 ## What the measurements show
 
@@ -1078,9 +1152,10 @@ Ten more programs were run on x86-64 as the corpus is, each the NumPy code of a 
 - **The fused run is 0.88x to 1.14x of NumPy on them,** ahead on three by 1.08x to 1.14x, level on five and behind on two. All give NumPy's bits. One of the two behind, pvlib's solar position at 0.97x, is 1.02x to 1.05x with a whole number of NumPy's taken as a number ([what was built on it](lazy-codebases-findings.md#issue-318-a-whole-number-of-numpys-is-a-number-of-an-expression)). The perceptron, the 0.88x, is 0.95x since.
 - **With the nine issues the study filed built, the fused run is 0.94x to 2.04x of NumPy on them:** perlin-numpy 2.04x, Matplotlib's hill shading 1.23x, prysm 1.15x, the convolutional network and scikit-image 1.12x, pvlib 1.10x, Astropy's models 1.08x, where it was 1.14x. The corpus is level. [The nine together](lazy-codebases-findings.md#the-nine-together) has the tables.
 - **No pattern was missing:** every expression found on arrays a kernel can read was planned.
+- **On the Apple M1 Pro the fused run with the nine built is 0.98x to 1.96x of NumPy on them:** perlin-numpy 1.96x, Astropy's models 1.16x, the convolutional network and prysm 1.12x and 1.10x, Matplotlib's hill shading 1.10x, scikit-image 1.09x, pvlib 1.06x; SALib, the speech features and the perceptron level within 2%. Astropy's models do not lose there (1.14x to 1.16x before, 1.16x after): NumPy's `power` on that processor does not slow with its result just after its operand. [The figures](lazy-codebases-findings.md#on-arm64).
 - **A third of their time is a mathematics library's functions,** `cos`, `sin`, `x ** 3`, `%`, which end an expression; a sixth is reductions along an axis. What a kind that is not bit-identical would be worth is measured in [lazy-inexact-design.md](lazy-inexact-design.md): glibc's vector functions in place of NumPy's own loops make pvlib's solar position 2.17x eagerly and 2.27x fused, so the gain is the library's and not fusion's, and the design recommends no such kind in the layer. `np.radians` and `np.degrees`, one multiplication each, are operations of an expression now.
 - **They found things in the layer that the corpus had not:** an array left transposed by the call that made it was declined, where NumPy walks it as it lies, and is walked in the order of memory since ([Computing a group](#computing-a-group)); rows of four with a value for each row were declined in a program of several steps, and are a program since, with the selection written on them ([Computing a group](#computing-a-group)); a sum along a last axis of two was NumPy's call for each row, and is one pass with its products since ([Reductions](#reductions)); a NumPy scalar of a whole-number type ended an expression, and is a number now ([What is fused](#an-expression)); a ufunc called with `out=`, `np.clip` and a function called on plain arrays cost 1 to 8 µs over NumPy's call, and are made by the core since, at 0.1 to 0.9 µs, which took scikit-learn's perceptron from 0.89x to 0.95x ([As the graph is built](#as-the-graph-is-built)); a lazy run computed node by node was up to 1.4x slower than the eager program, from a shape rule that walked a table of positions a second time and from calls that each made a new array where NumPy reuses a temporary's memory, and is 0.82x to 1.11x of it since a call writes into an operand nothing else reads ([lazy-design.md](lazy-design.md#computing)); and `type(x)` of a lazy array stopped Matplotlib, whose `np.empty(...).view(type(x))` a lazy array takes since ([lazy-design.md](lazy-design.md#what-a-library-asks-a-lazy-array)): the hill shading runs on a lazy elevation model and is level with where it was.
-- **The order the ways are timed in was worth several percent,** and both timing tools now time the ways in turn and keep no result of a program while they time ([what was built on it](lazy-codebases-findings.md#issue-323-the-ways-timed-in-turn-by-default)). The x86-64 tables of [Another processor](#another-processor) were taken again that way; the tables from the M1 Pro were taken one way after another.
+- **The order the ways are timed in was worth several percent,** and both timing tools now time the ways in turn and keep no result of a program while they time ([what was built on it](lazy-codebases-findings.md#issue-323-the-ways-timed-in-turn-by-default)). The x86-64 tables of [Another processor](#another-processor) were taken again that way, and so were the M1 Pro's ([The tables taken again in turn](#the-tables-taken-again-in-turn)); the tables that section stands beside are the first take, one way after another.
 
 ### What is open in the layer, and is not fusion
 
