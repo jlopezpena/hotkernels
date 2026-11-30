@@ -12,38 +12,38 @@ These are the figures that matter to someone running NumPy code: one Python stat
 
 | Statement | Elements | 16 elements | 1,048,576 elements |
 |---|---|---|---|
-| `np.argmax(x)` | float32 | 13.2x | 8.89x |
-| `x.argmax()` | float32 | 2.98x | 8.89x |
-| `np.clip(x, -0.5, 0.5)` | float32 | 11.1x | 11.3x |
-| `np.clip(x, -0.5, 0.5)` | float64 | 9.81x | 4.69x |
-| `x[mask]`, half selected | float32 | 2.48x | 30.7x |
-| `x[mask]`, half selected | float64 | 2.53x | 16.3x |
-| `x[mask] = 0.0`, half selected | float64 | 5.19x | 20.7x |
-| `np.nonzero(mask)`, few selected | bool | 1.25x | 13.4x |
-| `np.nonzero(m)`, rows of 22, few True | bool | 1.27x | 26.9x |
-| `np.cumsum(x)` | int64 | 1.94x | 12.3x |
-| `x.astype(np.float32)` | uint8 | 1.90x | 5.15x |
-| `np.sum(x)` | uint8 | 29.4x | 15.6x |
-| `np.count_nonzero(x)` | float64 | 3.34x | 3.78x |
-| `np.histogram(x, 50, (-3.0, 3.0))` | float64 | 6.13x | 9.33x |
-| `np.bincount(x)` | uint8 | 2.27x | 6.75x |
-| `np.isin(x, eight_values)` | int64 | 72.6x | 18.2x |
-| `np.searchsorted(a, v)` | float64 | 1.49x | 8.83x |
-| `np.searchsorted(a, v, side='right')` | float64 | 1.45x | 7.71x |
-| `np.digitize(x, bins)`, 1,000 bin edges | float64 | 1.10x | 26.8x |
-| `np.interp(x, xp, fp)` | float64 | 5.61x | 21.0x |
-| `np.cumsum(mask)`, half True | bool | 2.77x | 19.2x |
-| `np.maximum.accumulate(x)` | int64 | 2.93x | 14.2x |
-| `np.fmax.accumulate(x)` | float64 | 2.85x | 12.8x |
-| `np.fmax.reduceat(x, starts)`, runs of 16, 5% NaN | float64 | 3.46x | 3.05x |
-| `m.any(axis=1)`, rows of 22 | bool | 5.52x | 24.0x |
-| `np.bincount(x)`, codes 0 to 63 | int16 | 4.48x | 9.44x |
-| `np.bincount(x)`, codes 0 to 63 | int64 | 2.71x | 4.26x |
-| `np.where(c, a, b)`, half true | float64 | 4.79x | 1.60x |
+| `np.argmax(x)` | float32 | 15.3x | 8.90x |
+| `x.argmax()` | float32 | 3.94x | 8.88x |
+| `np.clip(x, -0.5, 0.5)` | float32 | 10.4x | 7.98x |
+| `np.clip(x, -0.5, 0.5)` | float64 | 8.79x | 3.18x |
+| `x[mask]`, half selected | float32 | 2.28x | 30.0x |
+| `x[mask]`, half selected | float64 | 2.32x | 15.8x |
+| `x[mask] = 0.0`, half selected | float64 | 5.76x | 20.3x |
+| `np.nonzero(mask)`, few selected | bool | 1.24x | 13.5x |
+| `np.nonzero(m)`, rows of 22, few True | bool | 1.36x | 27.1x |
+| `np.cumsum(x)` | int64 | 1.89x | 12.3x |
+| `x.astype(np.float32)` | uint8 | 1.71x | 5.02x |
+| `np.sum(x)` | uint8 | 32.5x | 14.9x |
+| `np.count_nonzero(x)` | float64 | 3.47x | 3.56x |
+| `np.histogram(x, 50, (-3.0, 3.0))` | float64 | 6.88x | 9.35x |
+| `np.bincount(x)` | uint8 | 2.18x | 6.74x |
+| `np.isin(x, eight_values)` | int64 | 63.4x | 18.1x |
+| `np.searchsorted(a, v)` | float64 | 1.49x | 8.14x |
+| `np.searchsorted(a, v, side='right')` | float64 | 1.41x | 8.79x |
+| `np.digitize(x, bins)`, 1,000 bin edges | float64 | 1.12x | 26.9x |
+| `np.interp(x, xp, fp)` | float64 | 4.61x | 22.8x |
+| `np.cumsum(mask)`, half True | bool | 2.73x | 17.5x |
+| `np.maximum.accumulate(x)` | int64 | 2.39x | 14.2x |
+| `np.fmax.accumulate(x)` | float64 | 2.38x | 12.9x |
+| `np.fmax.reduceat(x, starts)`, runs of 16, 5% NaN | float64 | 2.77x | 3.06x |
+| `m.any(axis=1)`, rows of 22 | bool | 4.78x | 24.1x |
+| `np.bincount(x)`, codes 0 to 63 | int16 | 3.85x | 9.39x |
+| `np.bincount(x)`, codes 0 to 63 | int64 | 2.29x | 4.23x |
+| `np.where(c, a, b)`, half true | float64 | 3.89x | 1.54x |
 
-The search and `np.interp` rows are timed with as many needles as elements, and `np.digitize` with 1,000 bin edges. The run started at a load average of 2.2, on a machine that also runs other work. The `np.nonzero(m)` row, on a matrix and on Apple Silicon only, is from a later run, on 20 November 2026 at a load average of 1.6.
+The search and `np.interp` rows are timed with as many needles as elements, and `np.digitize` with 1,000 bin edges. The run started at a load average of 1.1, on a machine that also runs other work.
 
-Read the two columns as two different stories. At a million elements the number is the kernel. At 16 elements it is mostly NumPy's own call path being skipped: `np.sum` on 16 bytes is 29x faster because a 1.2 µs wrapper was replaced by a 40 ns call, not because of how the bytes are added, and `np.clip` is 11x faster because the kernel is called before NumPy's wrapper and ufunc machinery run.
+Read the two columns as two different stories. At a million elements the number is the kernel. At 16 elements it is mostly NumPy's own call path being skipped: `np.sum` on 16 bytes is 33x faster because a 1.2 µs wrapper was replaced by a 37 ns call, not because of how the bytes are added, and `np.clip` is 11x faster because the kernel is called before NumPy's wrapper and ufunc machinery run.
 
 **A whole program.** `examples/workload.py` in the repository is an ordinary NumPy script, written with no knowledge of hotkernels: it cleans a signal, summarises an 8-bit image and looks up some ids, using eleven of these operations on two million elements. It runs in **45 ms on plain NumPy and 8.4 ms with the one line added**, and every result is identical bit for bit.
 
