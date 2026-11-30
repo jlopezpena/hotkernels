@@ -1,8 +1,10 @@
 # The first kernels: results and findings
 
-This records the first pass over the shortlist in [survey-design.md](survey-design.md): 23 kernels for 15 NumPy operations, each with a spec, a naive C reference and an attempt at beating that C in ARM64 assembly. Twenty-two ship as assembly and one as C. It covers the kernel half of phase 3 in [core-design.md](core-design.md). The other half, the binding and `install()`, is in [delivery-design.md](delivery-design.md).
+This began as the record of the first pass over the shortlist in [survey-design.md](survey-design.md): 23 kernels for 15 NumPy operations, each with a spec, a naive C reference and an attempt at beating that C in ARM64 assembly. Twenty-two ship as assembly and one as C. It covers the kernel half of phase 3 in [core-design.md](core-design.md). The other half, the binding and `install()`, is in [delivery-design.md](delivery-design.md).
 
 The numbers are the judge's. What is open to review is the set of decisions at the end.
+
+Kernels added since, from the second shortlist and later issues, have sections of their own, and a count given for the first 23 says so. The present count is in the [README](../README.md).
 
 The kernels exist for two architectures: ARM64, and x86-64 on Linux, written afterwards to the plan in [x86-64-design.md](x86-64-design.md). This document holds both.
 
