@@ -273,6 +273,17 @@ const STATEMENTS = [
       { hook: "function", skips: true, checks: (c) => common(c, { layout: "x is contiguous (any shape)", given: ["only the array is passed: no axis, dtype, out, keepdims, initial or where"] }) },
     ],
   },
+  { // hook_function.c try_sum_rows_function and hk_try_sum_rows (SUM_ROWS_MAX_COLS); x.sum(axis=-1) has the same checks at the method hook.
+    family: COUNT, code: "np.sum(x, axis=-1)", array: "x", sizes: false,
+    types: [T("float32", builtin("sum_rows_f32", "several rows at once")), T("float64", builtin("sum_rows_f64", "several rows at once")), OTHER],
+    typeText: "elements are float32 or float64",
+    extra: { label: "Rows", options: [{ label: "2 elements", ok: true }, { label: "7 elements", ok: true }, { label: "8 elements", ok: false }],
+      check: "the last axis has 1 to 7 elements: NumPy adds such a row from left to right, and a longer one in another order" },
+    path: [
+      { hook: "function", skips: true,
+        checks: (c) => common(c, { layout: "x has two or more dimensions, is in C order and aligned to its element size", given: ["axis is the number -1 or the last axis's, by position or by name", "dtype and out left out or None; no keepdims, initial or where", "the additions raise no flag NumPy reports (an overflow, infinities of both signs, a signalling NaN): otherwise the result is dropped and NumPy computes it and warns"] }) },
+    ],
+  },
   { // hook_function.c call_count_nonzero.
     family: COUNT, code: "np.count_nonzero(x)", array: "x",
     types: [T("int64", kernel("count_nonzero_i64")), T("float64", kernel("count_nonzero_f64")), OTHER],
