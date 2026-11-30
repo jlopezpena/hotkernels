@@ -78,3 +78,10 @@ The naive C carries 32 columns at once, a row at a time, which keeps bottleneck'
 - **check:** pass
 - **compare:** significantly faster, 1.008x [1.006 – 1.010], load average 10: the default at 256 elements 1.31x, the rest unchanged.
 - **Kept:** yes
+
+## 11. One row: copy it, NaN for NaN
+
+- **Idea:** with one row each column's minimum is its element, or NaN for a NaN: a load, an `fcmeq` with itself, a `bif` with NaN and a store per two columns, the last two columns an overlapping vector. No accumulators, no pass over `out` afterwards.
+- **check:** pass; the fuzz of attempt 4 with another seed: no difference.
+- **compare:** significantly faster, 1.069x [1.067 – 1.071], load average 28 to 39 (another job running): one row 2.61x for 37 columns (15.5 ns to 5.9 ns) and 1.92x for 64; 0.98x to 0.99x at 256 and 1,024 elements in two of the tables.
+- **Kept:** yes

@@ -255,6 +255,8 @@ _nanmin_cols_f64:
     b.lo    Lnone
     udiv    x5, x5, x4
     add     x5, x5, #1              // x5 = rows
+    cmp     x5, #1
+    b.eq    Lone_row
     lsl     x6, x4, #3              // x6 = bytes from one row to the next
     mov     x9, #0x7ff0000000000000 // +inf
     mov     x2, #0                  // x2 = 1 when IOC has to be set again on return
@@ -561,6 +563,51 @@ Lret:
     orr     x16, x16, #(1 << IOC_BIT)
     msr     fpsr, x16
 8:
+    mov     x0, x3
+    ret
+
+// One row: each column's minimum is its one element, or NaN for a NaN.
+Lone_row:
+    mov     x16, #0x7ff8000000000000
+    cmp     x3, #1
+    b.eq    Lone_row1
+    dup     v7.2d, x16
+    add     x17, x0, x3, lsl #3     // end of the row
+    add     x15, x1, x3, lsl #3     // end of out
+    ldur    q0, [x17, #-16]         // the last two columns, stored last
+    fcmeq   v1.2d, v0.2d, v0.2d
+    bif     v0.16b, v7.16b, v1.16b
+    mov     x13, x0
+    mov     x14, x1
+    sub     x12, x17, #32
+1:
+    cmp     x13, x12
+    b.hi    2f
+    ldp     q2, q3, [x13], #32
+    fcmeq   v4.2d, v2.2d, v2.2d
+    fcmeq   v5.2d, v3.2d, v3.2d
+    bif     v2.16b, v7.16b, v4.16b
+    bif     v3.16b, v7.16b, v5.16b
+    stp     q2, q3, [x14], #32
+    b       1b
+2:
+    sub     x12, x17, #16
+    cmp     x13, x12
+    b.hi    3f
+    ldr     q2, [x13]
+    fcmeq   v4.2d, v2.2d, v2.2d
+    bif     v2.16b, v7.16b, v4.16b
+    str     q2, [x14]
+3:
+    stur    q0, [x15, #-16]
+    mov     x0, x3
+    ret
+Lone_row1:
+    ldr     d0, [x0]
+    fmov    d1, x16
+    fcmp    d0, d0
+    fcsel   d0, d0, d1, vc          // ordered: the element, else NaN
+    str     d0, [x1]
     mov     x0, x3
     ret
 
