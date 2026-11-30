@@ -749,3 +749,74 @@ NOINLINE i64 nonzero_2d_bool(const u8 *m, i64 *out, i64 rows, i64 cols) {
 BENCH_OUT(nonzero_2d_bool, i64, (const u8 *m, i64 *out0, i64 rows, i64 cols, i64 fresh, i64 reps), (m, out, rows, cols))
 
 CAST(cast_i16_i64, i16, i64)
+
+// ================================================================ elementwise loops (issue 239)
+// NumPy's plain elementwise loops, to see whether each runs at the speed of
+// memory on this processor. Each is the loop a compiler is given; the copies
+// below are the floor: a binary operation reads two arrays and writes one.
+
+// out[i] = x[i] OP y[i], two arrays in, one out.
+#define ELEMENTWISE2(name, T, OUT_T, EXPR)                                     \
+    NOINLINE i64 name(const T *x, const T *y, OUT_T *out, i64 n) {             \
+        for (i64 i = 0; i < n; i++) out[i] = (OUT_T)(EXPR);                    \
+        return 0;                                                              \
+    }                                                                          \
+    BENCH_OUT(name, OUT_T, (const T *x, const T *y, OUT_T *out0, i64 n, i64 fresh, i64 reps), (x, y, out, n))
+
+// out[i] = x[i] OP c, an array and a scalar.
+#define ELEMENTWISE_SCALAR(name, T, OUT_T, EXPR)                               \
+    NOINLINE i64 name(const T *x, T c, OUT_T *out, i64 n) {                    \
+        for (i64 i = 0; i < n; i++) out[i] = (OUT_T)(EXPR);                    \
+        return 0;                                                              \
+    }                                                                          \
+    BENCH_OUT(name, OUT_T, (const T *x, T c, OUT_T *out0, i64 n, i64 fresh, i64 reps), (x, c, out, n))
+
+// out[i] = f(x[i]), one array in, one out.
+#define ELEMENTWISE1(name, T, OUT_T, EXPR)                                     \
+    NOINLINE i64 name(const T *x, OUT_T *out, i64 n) {                         \
+        for (i64 i = 0; i < n; i++) out[i] = (OUT_T)(EXPR);                    \
+        return 0;                                                              \
+    }                                                                          \
+    BENCH_OUT(name, OUT_T, (const T *x, OUT_T *out0, i64 n, i64 fresh, i64 reps), (x, out, n))
+
+// Signed overflow is undefined in C and wraps in NumPy, so int64 arithmetic
+// is done on the unsigned type.
+ELEMENTWISE2(ew_add_i64, i64, i64, (uint64_t)x[i] + (uint64_t)y[i])
+ELEMENTWISE2(ew_sub_i64, i64, i64, (uint64_t)x[i] - (uint64_t)y[i])
+ELEMENTWISE2(ew_mul_i64, i64, i64, (uint64_t)x[i] * (uint64_t)y[i])
+ELEMENTWISE2(ew_max_i64, i64, i64, x[i] > y[i] ? x[i] : y[i])
+ELEMENTWISE2(ew_min_i64, i64, i64, x[i] < y[i] ? x[i] : y[i])
+ELEMENTWISE2(ew_add_f64, f64, f64, x[i] + y[i])
+ELEMENTWISE2(ew_mul_f64, f64, f64, x[i] * y[i])
+ELEMENTWISE2(ew_div_f64, f64, f64, x[i] / y[i])
+ELEMENTWISE2(ew_add_f32, f32, f32, x[i] + y[i])
+ELEMENTWISE2(ew_mul_f32, f32, f32, x[i] * y[i])
+ELEMENTWISE2(ew_div_f32, f32, f32, x[i] / y[i])
+
+ELEMENTWISE2(ew_lt_i64, i64, u8, x[i] < y[i])
+ELEMENTWISE2(ew_le_i64, i64, u8, x[i] <= y[i])
+ELEMENTWISE2(ew_eq_i64, i64, u8, x[i] == y[i])
+ELEMENTWISE2(ew_ne_i64, i64, u8, x[i] != y[i])
+ELEMENTWISE2(ew_lt_f64, f64, u8, x[i] < y[i])
+ELEMENTWISE2(ew_le_f64, f64, u8, x[i] <= y[i])
+ELEMENTWISE2(ew_eq_f64, f64, u8, x[i] == y[i])
+ELEMENTWISE2(ew_ne_f64, f64, u8, x[i] != y[i])
+ELEMENTWISE_SCALAR(ew_lt_i64_scalar, i64, u8, x[i] < c)
+ELEMENTWISE_SCALAR(ew_le_i64_scalar, i64, u8, x[i] <= c)
+ELEMENTWISE_SCALAR(ew_eq_i64_scalar, i64, u8, x[i] == c)
+ELEMENTWISE_SCALAR(ew_ne_i64_scalar, i64, u8, x[i] != c)
+ELEMENTWISE_SCALAR(ew_lt_f64_scalar, f64, u8, x[i] < c)
+ELEMENTWISE_SCALAR(ew_le_f64_scalar, f64, u8, x[i] <= c)
+ELEMENTWISE_SCALAR(ew_eq_f64_scalar, f64, u8, x[i] == c)
+ELEMENTWISE_SCALAR(ew_ne_f64_scalar, f64, u8, x[i] != c)
+
+ELEMENTWISE1(ew_isnan_f64, f64, u8, x[i] != x[i])
+ELEMENTWISE1(ew_isnan_f32, f32, u8, x[i] != x[i])
+ELEMENTWISE2(ew_and_bool, u8, u8, x[i] & y[i])
+ELEMENTWISE2(ew_or_bool, u8, u8, x[i] | y[i])
+ELEMENTWISE1(ew_not_bool, u8, u8, !x[i])
+
+// The floor: a copy of the same bytes, 8, 4 and 1 per element.
+ELEMENTWISE1(ew_copy_f64, f64, f64, x[i])
+ELEMENTWISE1(ew_copy_f32, f32, f32, x[i])
+ELEMENTWISE1(ew_copy_u8, u8, u8, x[i])
