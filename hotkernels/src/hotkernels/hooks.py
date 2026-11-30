@@ -53,14 +53,14 @@ ARM64_MACHINES = ("arm64", "aarch64")
 # subtract loops. They are not built for other architectures.
 ON_ARM64 = platform.machine() in ARM64_MACHINES
 # The operation of the in-place add and subtract loops. The binding does not
-# count the calls they leave to NumPy, since every float64 add and subtract
-# reaches them, so the report leaves that column blank for them.
+# count the calls they leave to NumPy, since every float64 and float32 add and
+# subtract reaches them, so the report leaves that column blank for them.
 INPLACE = "inplace"
 # Why the in-place loops are not installed on another architecture.
 INPLACE_ARM64_ONLY = "ARM64 only: see docs/gradient-step-findings.md"
-# Element count of the in-place probes: the fewest the loops take
-# (INPLACE_MIN_N in hook_loop.c).
-PROBE_INPLACE_N = 131072
+# Element count of the in-place probes, by element type: the fewest the loops
+# take (INPLACE_MIN_N_F64 and INPLACE_MIN_N_F32 in hook_loop.c).
+PROBE_INPLACE_N = {np.float64: 131072, np.float32: 65536}
 # Value the in-place probes add to or subtract from each element.
 PROBE_INPLACE_STEP = 0.375
 
@@ -367,17 +367,20 @@ def _clip(dtype: type) -> np.ndarray:
     return _clip_with(dtype, np.clip)
 
 
-def _inplace(in_place: Callable[[np.ndarray, np.ndarray], np.ndarray]) -> tuple[bool, np.ndarray]:
-    """Probe an in-place loop: `w += b` or `w -= b` on PROBE_INPLACE_N float64 elements.
+def _inplace(dtype: type, in_place: Callable[[np.ndarray, np.ndarray], np.ndarray]) -> tuple[bool, np.ndarray]:
+    """Probe an in-place loop: `w += b` or `w -= b` on as many elements as the loop takes at least.
 
     Args:
+        dtype: Element type of both arrays, np.float64 or np.float32: a key of
+            PROBE_INPLACE_N.
         in_place: The in-place operator, `operator.iadd` or `operator.isub`.
 
     Returns:
         Whether the operator returned `w` itself, and `w` afterwards.
     """
-    w = np.arange(PROBE_INPLACE_N, dtype=np.float64)
-    b = np.full(PROBE_INPLACE_N, PROBE_INPLACE_STEP)
+    n = PROBE_INPLACE_N[dtype]
+    w = np.arange(n, dtype=dtype)
+    b = np.full(n, PROBE_INPLACE_STEP, dtype=dtype)
     return in_place(w, b) is w, w
 
 
@@ -1005,9 +1008,12 @@ HOOKS: tuple[Hook, ...] = (
     Hook("loop.clip.f32", INNER_LOOP, (Probe("clip_f32", partial(_clip, np.float32)),)),
     Hook("loop.clip.f64", INNER_LOOP, (Probe("clip_f64", partial(_clip, np.float64)),)),
     *((
-        Hook("loop.add.f64", INNER_LOOP, (Probe("add_inplace_f64", partial(_inplace, operator.iadd)),)),
+        Hook("loop.add.f64", INNER_LOOP, (Probe("add_inplace_f64", partial(_inplace, np.float64, operator.iadd)),)),
         Hook("loop.subtract.f64", INNER_LOOP,
-             (Probe("subtract_inplace_f64", partial(_inplace, operator.isub)),)),
+             (Probe("subtract_inplace_f64", partial(_inplace, np.float64, operator.isub)),)),
+        Hook("loop.add.f32", INNER_LOOP, (Probe("add_inplace_f32", partial(_inplace, np.float32, operator.iadd)),)),
+        Hook("loop.subtract.f32", INNER_LOOP,
+             (Probe("subtract_inplace_f32", partial(_inplace, np.float32, operator.isub)),)),
     ) if ON_ARM64 else ()),
     Hook("function.argmax", FUNCTION, (
         Probe("argmax_f32", partial(_argext_function, np.float32, np.argmax, 1.0)),
@@ -1262,6 +1268,10 @@ KERNELS: tuple[KernelInfo, ...] = (
     KernelInfo("add_inplace_f64", "x += y", "float64", INPLACE, ("loop.add.f64",),
                unbound_reason=None if ON_ARM64 else INPLACE_ARM64_ONLY, builtin=True),
     KernelInfo("subtract_inplace_f64", "x -= y", "float64", INPLACE, ("loop.subtract.f64",),
+               unbound_reason=None if ON_ARM64 else INPLACE_ARM64_ONLY, builtin=True),
+    KernelInfo("add_inplace_f32", "x += y", "float32", INPLACE, ("loop.add.f32",),
+               unbound_reason=None if ON_ARM64 else INPLACE_ARM64_ONLY, builtin=True),
+    KernelInfo("subtract_inplace_f32", "x -= y", "float32", INPLACE, ("loop.subtract.f32",),
                unbound_reason=None if ON_ARM64 else INPLACE_ARM64_ONLY, builtin=True),
     # NumPy's own inner loops, called directly by the ufunc lane for
     # elementwise calls on small arrays: `a + b`, `a > 0`, `np.exp(a)`.

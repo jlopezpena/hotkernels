@@ -8,12 +8,16 @@
 3. `allocator`: both applications on NumPy's allocator and on a caching one.
 4. `accumulations`: the two accumulations of `min_char_rnn`, timed alone at
    the program's sizes against what fusing each would leave.
+5. `after_product`: in-place statements the binding's loops take, alone, in
+   the cache and after a threaded `x @ w`, on plain NumPy and with hotkernels
+   installed: the other element types and operations of issues 202 and 203.
 
 Every timing alternates the ways it compares, round by round, so that a change
 in the machine's load falls on all of them.
 """
 from __future__ import annotations
 
+import operator
 import os
 import resource
 import time
@@ -60,6 +64,10 @@ SMALL = 1e-12
 NS_PER_US, NS_PER_MS = 1e3, 1e6
 # Seed of the arrays the study makes up.
 SEED = 0
+# Timed calls per block of `after_product`, and blocks per setting, which
+# alternate between plain NumPy and hotkernels installed.
+AFTER_PRODUCT_REPEATS = 40
+AFTER_PRODUCT_BLOCKS = 3
 
 
 def _faults() -> int:
@@ -363,6 +371,99 @@ def after_reader(repeats: int = REPEATS) -> list[ReaderResult]:
                     before()
                     times[name].append(_ns(loop))
             results.append(ReaderResult(shape, reader, *(float(np.median(times[name])) for name in loops)))
+    return results
+
+
+# ------------------------------------------------------------ after_product
+
+
+@dataclass(frozen=True)
+class InPlace:
+    """An in-place statement `after_product` times."""
+
+    # The statement, as the report shows it.
+    text: str
+    # Element type of w and of the other operand.
+    dtype: type
+    # Shape of w.
+    shape: tuple[int, int]
+    # Rows of the batch that `x @ w` multiplies w by. Accelerate threads the
+    # product from a size that grows with the batch as well as with w.
+    batch: int
+    # Runs the statement on (w, b), b an array of w's shape.
+    call: Callable[[np.ndarray, np.ndarray], object]
+
+
+@dataclass(frozen=True)
+class AfterProductResult:
+    """One in-place statement timed after one thing was done to w, on plain NumPy and installed."""
+
+    # The statement.
+    statement: InPlace
+    # What was done to w before each timed call.
+    reader: str
+    # Median nanoseconds on plain NumPy and with hotkernels installed.
+    numpy: float
+    installed: float
+
+
+# The statements `after_product` times: float64 as the gradient step of
+# mlp_train has it, and float32 at the same shape, where Accelerate does not
+# thread the product, at a wider one, where it does, and at a small one with
+# a batch large enough for it to.
+AFTER_PRODUCT: tuple[InPlace, ...] = (
+    InPlace("w -= b", np.float64, (INPUTS, HIDDEN), READER_BATCH, operator.isub),
+    InPlace("w -= b", np.float32, (INPUTS, HIDDEN), READER_BATCH, operator.isub),
+    InPlace("w -= b", np.float32, (INPUTS, 4 * HIDDEN), READER_BATCH, operator.isub),
+    InPlace("w += b", np.float32, (INPUTS, 4 * HIDDEN), READER_BATCH, operator.iadd),
+    InPlace("w -= b", np.float32, (256, 256), 2048, operator.isub),
+)
+
+
+def _blocks(call: Callable[[], object], before: Callable[[], object]) -> dict[bool, list[int]]:
+    """Time `call` after `before`, in blocks alternating between plain NumPy and hotkernels installed.
+
+    Args:
+        call: The statement.
+        before: What is done to w before each timed call.
+
+    Returns:
+        The nanoseconds of every call, keyed by whether hotkernels was
+        installed. hotkernels is left uninstalled.
+    """
+    times: dict[bool, list[int]] = {False: [], True: []}
+    for _ in range(AFTER_PRODUCT_BLOCKS):
+        for installed in (False, True):
+            if installed:
+                hotkernels.install()
+            for _ in range(AFTER_PRODUCT_REPEATS):
+                before()
+                times[installed].append(_ns(call))
+            if installed:
+                hotkernels.uninstall()
+    return times
+
+
+def after_product(statements: tuple[InPlace, ...] = AFTER_PRODUCT) -> list[AfterProductResult]:
+    """Time each in-place statement with w in the cache and after `x @ w`, plain and installed.
+
+    Args:
+        statements: The statements to time.
+
+    Returns:
+        Two results per statement: with nothing done to w before each call,
+        and after `x @ w`.
+    """
+    results = []
+    for statement in statements:
+        rng = np.random.default_rng(SEED)
+        w = rng.standard_normal(statement.shape).astype(statement.dtype)
+        b = (rng.standard_normal(statement.shape) * SMALL).astype(statement.dtype)
+        x = rng.standard_normal((statement.batch, statement.shape[0])).astype(statement.dtype)
+        for reader, before in (("nothing", lambda: None), ("x @ w", lambda: x @ w)):
+            times = _blocks(lambda: statement.call(w, b), before)
+            results.append(AfterProductResult(statement, reader, float(np.median(times[False])),
+                                              float(np.median(times[True]))))
     return results
 
 

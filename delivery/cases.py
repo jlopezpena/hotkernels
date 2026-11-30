@@ -6034,23 +6034,26 @@ def unique_cases() -> Iterator[Case]:
     yield from _unique_layout_cases()
 # ---------------------------------------------------------------- inplace
 
-# The binding's loops for float64 adds and subtracts whose output is their
-# first input, on ARM64 (hook_loop.c). Elsewhere they are not built and every
-# call is NumPy's.
-INPLACE_KERNELS = {"add": "add_inplace_f64", "subtract": "subtract_inplace_f64"}
+# The binding's loops for adds and subtracts whose output is their first
+# input, on ARM64 (hook_loop.c), by operation and element type. Elsewhere
+# they are not built and every call is NumPy's.
+INPLACE_KERNELS = {
+    ("add", "f64"): "add_inplace_f64", ("subtract", "f64"): "subtract_inplace_f64",
+    ("add", "f32"): "add_inplace_f32", ("subtract", "f32"): "subtract_inplace_f32",
+}
+# The operations and the element types the loops take.
+INPLACE_OPERATIONS = ("add", "subtract")
+INPLACE_DTYPES = ("f64", "f32")
 # The ufunc and the in-place operator of each.
 INPLACE_UFUNCS = {"add": (np.add, operator.iadd), "subtract": (np.subtract, operator.isub)}
-# Element types beside float64 that the loops must leave to NumPy.
-INPLACE_NEIGHBOURS = ("f32", "i64")
-# The fewest elements the loops take: INPLACE_MIN_N in hook_loop.c.
-INPLACE_MIN_N = 131072
-# Sizes of the sweep over values: the general sweep, and the sizes around the
-# limit, which is a multiple of the loops' step of 16 elements, so the sizes
-# above it also end in a part step.
-INPLACE_SIZES = tuple(sorted({*VALUE_SIZES, *(INPLACE_MIN_N + d for d in (-1, 0, 1, 15, 17))}))
-# Sizes of the sweep over layouts and spellings: empty, the general ones, and
-# the limit and one below it.
-INPLACE_LAYOUT_SIZES = (0, *LAYOUT_SIZES, INPLACE_MIN_N - 1, INPLACE_MIN_N)
+# Element types beside those that the loops must leave to NumPy.
+INPLACE_NEIGHBOURS = ("i64", "i32")
+# The fewest elements the loops take, by element type: INPLACE_MIN_N_F64 and
+# INPLACE_MIN_N_F32 in hook_loop.c.
+INPLACE_MIN_N = {"f64": 131072, "f32": 65536}
+# Bytes the loops handle per step, a cache line of the Apple M1: 16 float64
+# or 32 float32 elements.
+INPLACE_LINE_BYTES = 128
 # The scalar of the case with a scalar operand, which steps by zero.
 INPLACE_SCALAR = 0.375
 # Layouts on which a plain call must be taken: NumPy hands the loop the
@@ -6059,26 +6062,64 @@ INPLACE_TAKEN_LAYOUTS = ("contiguous", "rows")
 # Layouts the in-place cases skip: a list or a zero-dimensional array cannot
 # be written in place as an operand, and a masked array decides for itself.
 INPLACE_SKIPPED_LAYOUTS = ("list", "zero_d", "masked_array")
-# A value whose double overflows, for the cases under np.errstate.
-INPLACE_HUGE = 1e308
-# Shape of the matrix and of the batch of the case that reproduces the
-# gradient step of mlp_train: a product on several threads, then w -= b.
-INPLACE_MATRIX = (784, 256)
+# A value whose sum with itself overflows, by element type, for the cases
+# under np.errstate.
+INPLACE_HUGE = {"f64": 1e308, "f32": 3e38}
+# Shape of the matrix of the case that reproduces the gradient step of
+# mlp_train, by element type: a product on several threads, then w -= b.
+# Accelerate multiplies a float32 matrix of 784 x 256 by the batch on one
+# thread, so the float32 case has a wider one, which it threads.
+INPLACE_MATRIX = {"f64": (784, 256), "f32": (784, 1024)}
+# Rows of the batch the matrix is multiplied by.
 INPLACE_BATCH = 128
 
 
-def _inplace_expect(operation: str, n: int) -> str | None:
-    """Say whether a loop takes a plain in-place call of `operation` on `n` float64 elements.
+def _inplace_sizes(dtype: str) -> tuple[int, ...]:
+    """Return the sizes of the sweep over values for one element type.
+
+    Args:
+        dtype: "f64" or "f32".
+
+    Returns:
+        The general sweep, and the sizes around the type's limit, which is a
+        multiple of the loops' step of one line, with the sizes above it
+        ending in a part step.
+    """
+    line = INPLACE_LINE_BYTES // np_dtype(dtype).itemsize
+    limit = INPLACE_MIN_N[dtype]
+    return tuple(sorted({*VALUE_SIZES, *(limit + d for d in (-1, 0, 1, line - 1, line + 1))}))
+
+
+def _inplace_layout_sizes(dtype: str) -> tuple[int, ...]:
+    """Return the sizes of the sweep over layouts and spellings for one element type.
+
+    Args:
+        dtype: An element type the loops take, or one of INPLACE_NEIGHBOURS,
+            which is swept at float64's sizes.
+
+    Returns:
+        Empty, the general sizes, and the type's limit and one below it.
+    """
+    limit = INPLACE_MIN_N.get(dtype, INPLACE_MIN_N["f64"])
+    return (0, *LAYOUT_SIZES, limit - 1, limit)
+
+
+def _inplace_expect(operation: str, dtype: str, n: int) -> str | None:
+    """Say whether a loop takes a plain in-place call of `operation` on `n` elements of `dtype`.
 
     Args:
         operation: "add" or "subtract".
+        dtype: Element type as a spec name.
         n: Element count.
 
     Returns:
-        The loop's name, or None where the loops are not built or the array
-        has fewer than INPLACE_MIN_N elements.
+        The loop's name, or None where the loops are not built, for an element
+        type they do not take, or when the array has fewer elements than the
+        type's INPLACE_MIN_N.
     """
-    return INPLACE_KERNELS[operation] if ON_ARM64 and n >= INPLACE_MIN_N else None
+    if not ON_ARM64 or dtype not in INPLACE_DTYPES or n < INPLACE_MIN_N[dtype]:
+        return None
+    return INPLACE_KERNELS[operation, dtype]
 
 
 def _pair(dtype: str, n: int, w_class: str, b_class: str, w_variant: Variant = CONTIGUOUS,
@@ -6101,9 +6142,9 @@ def _pair(dtype: str, n: int, w_class: str, b_class: str, w_variant: Variant = C
     return w, b
 
 
-def _nan_pair(n: int) -> tuple:
-    """Build two float64 operands that both hold NaNs, of different payloads and signs."""
-    return unusual_nans("f64", n), np.roll(unusual_nans("f64", n), 1)
+def _nan_pair(dtype: str, n: int) -> tuple:
+    """Build two operands of a float type that both hold NaNs, of different payloads and signs."""
+    return unusual_nans(dtype, n), np.roll(unusual_nans(dtype, n), 1)
 
 
 def _in_place(operation: str, w, b):
@@ -6192,11 +6233,11 @@ def _errstate(setting: str, operation: str, w, b):
         return INPLACE_UFUNCS[operation][1](w, b)
 
 
-def _overflowing(operation: str, n: int) -> tuple:
-    """Build float64 operands whose sum or difference overflows at every third element."""
-    w, b = values("f64", n, arg="w"), values("f64", n, arg="b")
-    w[::3] = INPLACE_HUGE
-    b[::3] = INPLACE_HUGE if operation == "add" else -INPLACE_HUGE
+def _overflowing(operation: str, dtype: str, n: int) -> tuple:
+    """Build operands of a float type whose sum or difference overflows at every third element."""
+    w, b = values(dtype, n, arg="w"), values(dtype, n, arg="b")
+    w[::3] = INPLACE_HUGE[dtype]
+    b[::3] = INPLACE_HUGE[dtype] if operation == "add" else -INPLACE_HUGE[dtype]
     return w, b
 
 
@@ -6205,26 +6246,27 @@ def _after_product(operation: str, w, b):
 
     Args:
         operation: "add" or "subtract".
-        w: The weights, INPLACE_MATRIX.
-        b: The update, INPLACE_MATRIX.
+        w: The weights, of INPLACE_MATRIX's shape for their type.
+        b: The update, of the same shape and type.
 
     Returns:
         w after the update, and the product, so both are compared.
     """
-    batch = values("f64", INPLACE_BATCH * w.shape[0], arg="x").reshape(INPLACE_BATCH, w.shape[0])
+    batch = values("f64", INPLACE_BATCH * w.shape[0], arg="x").reshape(INPLACE_BATCH, w.shape[0]).astype(w.dtype)
     product = batch @ w
     INPLACE_UFUNCS[operation][1](w, b)
     return w, product
 
 
-def _matrix_pair() -> tuple:
-    """Build the weights and the update of the gradient-step case."""
-    size = INPLACE_MATRIX[0] * INPLACE_MATRIX[1]
-    return values("f64", size, arg="w").reshape(INPLACE_MATRIX), values("f64", size, arg="b").reshape(INPLACE_MATRIX)
+def _matrix_pair(dtype: str) -> tuple:
+    """Build the weights and the update of the gradient-step case for one element type."""
+    shape = INPLACE_MATRIX[dtype]
+    size = shape[0] * shape[1]
+    return values(dtype, size, arg="w").reshape(shape), values(dtype, size, arg="b").reshape(shape)
 
 
 def inplace_cases() -> Iterator[Case]:
-    """Yield the cases of float64 adds and subtracts whose output is their first input.
+    """Yield the cases of float64 and float32 adds and subtracts whose output is their first input.
 
     On ARM64 the binding's loops take a call when the output is the first
     input, all three operands step by one element and the second input is
@@ -6234,22 +6276,11 @@ def inplace_cases() -> Iterator[Case]:
     byte-swapped operand, and every other element type are NumPy's. On other
     architectures every call is NumPy's.
     """
-    for operation in INPLACE_KERNELS:
+    for operation in INPLACE_OPERATIONS:
         call = partial(_in_place, operation)
         text = f"w {'+' if operation == 'add' else '-'}= b"
-        plain, positional = judge_cases.classes("f64")
-        for n in INPLACE_SIZES:
-            for cls in (*plain, *positional):
-                yield Case("inplace", f"{text} f64 n={n} w={cls}", partial(_pair, "f64", n, cls, judge_cases.RANDOM),
-                           call, _inplace_expect(operation, n))
-                yield Case("inplace", f"{text} f64 n={n} b={cls}", partial(_pair, "f64", n, judge_cases.RANDOM, cls),
-                           call, _inplace_expect(operation, n))
-            yield Case("inplace", f"{text} f64 n={n} both=signalling and negative NaNs", partial(_nan_pair, n),
-                       call, _inplace_expect(operation, n))
-            for setting in ("raise", "warn", "ignore"):
-                yield Case("inplace", f"np.errstate(all={setting!r}) {text} f64 n={n} overflowing every third",
-                           partial(_overflowing, operation, n), partial(_errstate, setting, operation),
-                           _inplace_expect(operation, n))
+        for dtype in INPLACE_DTYPES:
+            yield from _inplace_value_cases(operation, dtype, call, text)
         spellings = (
             (text, call, TAKES),
             (f"np.{operation}(w, b, out=w)", partial(_ufunc_out, operation), TAKES),
@@ -6265,30 +6296,76 @@ def inplace_cases() -> Iterator[Case]:
             (f"np.{operation}.reduce(rows, axis=0)", partial(_column_sums, operation), MAYBE),
             (f"rows {text[2:4]} b[:{COLUMNS}]", partial(_broadcast_row, operation), MAYBE),
         )
-        for dtype in ("f64", *INPLACE_NEIGHBOURS):
-            for n in INPLACE_LAYOUT_SIZES:
-                for spelling_text, spelling_call, kind in spellings:
-                    for variant in variants_for(dtype, n):
-                        if variant.name in INPLACE_SKIPPED_LAYOUTS:
-                            continue
-                        takes = _inplace_expect(operation, n) if dtype == "f64" else None
-                        expect = None
-                        # A reduction down the rows of a matrix may add each
-                        # row into the result in place, which the loop takes.
-                        if spelling_call.func is _reduce and variant.dims == 2 and takes:
-                            expect = ANY
-                        elif kind != NEVER and takes:
-                            taken = kind == TAKES and variant.name in INPLACE_TAKEN_LAYOUTS
-                            expect = takes if taken else ANY
-                        yield Case("inplace", f"{spelling_text} {dtype} n={n} layout={variant.name}",
-                                   partial(_pair, dtype, n, judge_cases.RANDOM, judge_cases.RANDOM, variant, variant),
-                                   spelling_call, expect)
-        yield Case("inplace", f"x @ w, then {text}, on {INPLACE_MATRIX[0]} x {INPLACE_MATRIX[1]}", _matrix_pair,
-                   partial(_after_product, operation), _inplace_expect(operation, INPLACE_MATRIX[0] * INPLACE_MATRIX[1]))
-        # Large enough for NumPy's elision of temporaries, which may then add
-        # into the temporary in place.
-        yield Case("inplace", f"(w * 1.0) {text[2]} b on {INPLACE_MATRIX[0]} x {INPLACE_MATRIX[1]}", _matrix_pair,
-                   partial(_elided, operation), ANY if ON_ARM64 else None)
+        for dtype in (*INPLACE_DTYPES, *INPLACE_NEIGHBOURS):
+            yield from _inplace_layout_cases(operation, dtype, spellings)
+        for dtype in INPLACE_DTYPES:
+            rows, cols = INPLACE_MATRIX[dtype]
+            yield Case("inplace", f"x @ w, then {text}, on {rows} x {cols} {dtype}", partial(_matrix_pair, dtype),
+                       partial(_after_product, operation), _inplace_expect(operation, dtype, rows * cols))
+            # Large enough for NumPy's elision of temporaries, which may then
+            # add into the temporary in place.
+            yield Case("inplace", f"(w * 1.0) {text[2]} b on {rows} x {cols} {dtype}", partial(_matrix_pair, dtype),
+                       partial(_elided, operation), ANY if ON_ARM64 else None)
+
+
+def _inplace_value_cases(operation: str, dtype: str, call: Callable, text: str) -> Iterator[Case]:
+    """Yield the sweep over values of `w += b` or `w -= b` on one float type.
+
+    Args:
+        operation: "add" or "subtract".
+        dtype: "f64" or "f32".
+        call: Runs the in-place operator on (w, b).
+        text: The statement, as the case labels show it.
+
+    Yields:
+        Every value class in either operand at every size of the type's
+        sweep, NaNs of unusual payloads in both, and an overflow under each
+        setting of np.errstate.
+    """
+    plain, positional = judge_cases.classes(dtype)
+    for n in _inplace_sizes(dtype):
+        expect = _inplace_expect(operation, dtype, n)
+        for cls in (*plain, *positional):
+            yield Case("inplace", f"{text} {dtype} n={n} w={cls}", partial(_pair, dtype, n, cls, judge_cases.RANDOM),
+                       call, expect)
+            yield Case("inplace", f"{text} {dtype} n={n} b={cls}", partial(_pair, dtype, n, judge_cases.RANDOM, cls),
+                       call, expect)
+        yield Case("inplace", f"{text} {dtype} n={n} both=signalling and negative NaNs", partial(_nan_pair, dtype, n),
+                   call, expect)
+        for setting in ("raise", "warn", "ignore"):
+            yield Case("inplace", f"np.errstate(all={setting!r}) {text} {dtype} n={n} overflowing every third",
+                       partial(_overflowing, operation, dtype, n), partial(_errstate, setting, operation), expect)
+
+
+def _inplace_layout_cases(operation: str, dtype: str, spellings: tuple) -> Iterator[Case]:
+    """Yield every spelling of an in-place add or subtract on every layout of one element type.
+
+    Args:
+        operation: "add" or "subtract".
+        dtype: An element type the loops take, or one of INPLACE_NEIGHBOURS.
+        spellings: (label, call, kind) triples, kind saying whether a loop
+            TAKES the plain call, NEVER takes it, or MAYBE does.
+
+    Yields:
+        One case per spelling, size and layout.
+    """
+    for n in _inplace_layout_sizes(dtype):
+        takes = _inplace_expect(operation, dtype, n)
+        for spelling_text, spelling_call, kind in spellings:
+            for variant in variants_for(dtype, n):
+                if variant.name in INPLACE_SKIPPED_LAYOUTS:
+                    continue
+                expect = None
+                # A reduction down the rows of a matrix may add each row into
+                # the result in place, which the loop takes.
+                if spelling_call.func is _reduce and variant.dims == 2 and takes:
+                    expect = ANY
+                elif kind != NEVER and takes:
+                    taken = kind == TAKES and variant.name in INPLACE_TAKEN_LAYOUTS
+                    expect = takes if taken else ANY
+                yield Case("inplace", f"{spelling_text} {dtype} n={n} layout={variant.name}",
+                           partial(_pair, dtype, n, judge_cases.RANDOM, judge_cases.RANDOM, variant, variant),
+                           spelling_call, expect)
 
 
 # --- bottleneck's nanmean, nanstd, nanmin and nanmax -----------------------

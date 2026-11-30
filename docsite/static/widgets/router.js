@@ -24,8 +24,12 @@ const LANE_MAX_N = 16384;
 const SHORT_LOOP_MAX_N = 4096;
 // Fewest elements the stable argsort kernels take (ARGSORT_MIN_N in hook_method.c).
 const ARGSORT_MIN_N = 256;
-// Fewest elements the in-place add and subtract loops take (INPLACE_MIN_N in hook_loop.c).
-const INPLACE_MIN_N = 131072;
+// Fewest elements the in-place add and subtract loops take, and their size,
+// by element type (INPLACE_MIN_N_F64 and INPLACE_MIN_N_F32 in hook_loop.c).
+const INPLACE_MIN_N = { float64: 131072, float32: 65536 };
+const INPLACE_MIN_TEXT = { float64: "1 MB", float32: "256 KB" };
+// Bytes per element of the types the in-place loops take.
+const INPLACE_BYTES = { float64: 8, float32: 4 };
 // The two array sizes the reader can choose between.
 const SIZES = [16, 1048576];
 
@@ -442,9 +446,9 @@ const STATEMENTS = [
         given: ["the number is a Python float or int, or a NumPy number of a's type, and converts to a's type exactly", ...LANE_GIVEN] }) },
     ],
   },
-  { // hook_ufunc.c call_lane; below it hook_loop.c, the in-place subtract loop, ARM64 only.
+  { // hook_ufunc.c call_lane; below it hook_loop.c, the in-place subtract loops, ARM64 only.
     family: ELEM, code: "w -= b", array: "w", plainText: "w and b are exactly ndarrays, not subclasses", detour: "3 to 4 ns",
-    types: [T("float64", LANE, { inplace: "subtract_inplace_f64" }), T("float32", LANE), OTHER],
+    types: [T("float64", LANE, { inplace: "subtract_inplace_f64" }), T("float32", LANE, { inplace: "subtract_inplace_f32" }), OTHER],
     typeText: "w and b share an element type the lane takes: here float64 or float32",
     extra: { label: "Machine", options: [{ label: "Apple Silicon", ok: true, arm: true }, { label: "x86-64", ok: true }] },
     path: [
@@ -452,11 +456,11 @@ const STATEMENTS = [
         size: { text: `at most ${LANE_MAX_N.toLocaleString("en-US")} elements: above that NumPy's call path is under 5% of the call`, ok: (n) => n <= LANE_MAX_N },
         given: ["the output is w itself, the first input"] }) },
       { hook: "loop", note: LOOP_NOTE, applies: (c) => Boolean(c.type.inplace),
-        via: "The lane passes the call on. NumPy runs its subtract ufunc, which calls its loop for float64.",
+        via: "The lane passes the call on. NumPy runs its subtract ufunc, which calls its loop for the element type.",
         checks: (c) => [
-          check("w, b and the output step by 8 bytes: contiguous", c.layoutOk),
+          check(`w, b and the output step by ${INPLACE_BYTES[c.type.label]} bytes: contiguous`, c.layoutOk),
           check("the output is w itself, the first input", true),
-          check(`at least ${INPLACE_MIN_N.toLocaleString("en-US")} elements (1 MB)`, c.n >= INPLACE_MIN_N),
+          check(`at least ${INPLACE_MIN_N[c.type.label].toLocaleString("en-US")} elements (${INPLACE_MIN_TEXT[c.type.label]})`, c.n >= INPLACE_MIN_N[c.type.label]),
           check("an Apple Silicon machine: on x86-64 the loop is not built", Boolean(c.extra.arm)),
         ],
         serve: (c) => builtin(c.type.inplace, "prefetching the output for a store") },

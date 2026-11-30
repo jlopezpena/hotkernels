@@ -568,6 +568,11 @@ def _two_floats(n: int) -> tuple:
     return rng.standard_normal(n), rng.standard_normal(n)
 
 
+def _two_float32s(n: int) -> tuple:
+    """Build two arrays of normally distributed float32 values."""
+    return tuple(a.astype(np.float32) for a in _two_floats(n))
+
+
 def _float_matrix_and_row(n: int) -> tuple:
     """Build a float64 matrix of TIMED_COLUMNS columns and n elements, and a row of it."""
     rng = _rng(n)
@@ -600,12 +605,16 @@ def _subtract_scalar(w: np.ndarray) -> None:
     w -= HI
 
 
-# The loops of the binding that take float64 adds and subtracts in place,
-# where they are built: ARM64 only. Elsewhere the statements are timed as
-# calls left to NumPy, and so they are below INPLACE_MIN_N elements.
-INPLACE_MIN_N = 131072
-SUBTRACT_IN_PLACE = "subtract_inplace_f64" if ON_ARM64 else None
-ADD_IN_PLACE = "add_inplace_f64" if ON_ARM64 else None
+# The loops of the binding that take float64 and float32 adds and subtracts
+# in place, where they are built: ARM64 only. Elsewhere the statements are
+# timed as calls left to NumPy, and so they are below the fewest elements the
+# loops take (INPLACE_MIN_N_F64 and INPLACE_MIN_N_F32 in hook_loop.c).
+INPLACE_MIN_N_F64 = 131072
+INPLACE_MIN_N_F32 = 65536
+SUBTRACT_IN_PLACE_F64 = "subtract_inplace_f64" if ON_ARM64 else None
+ADD_IN_PLACE_F64 = "add_inplace_f64" if ON_ARM64 else None
+SUBTRACT_IN_PLACE_F32 = "subtract_inplace_f32" if ON_ARM64 else None
+ADD_IN_PLACE_F32 = "add_inplace_f32" if ON_ARM64 else None
 
 
 def _set_element(x: np.ndarray) -> None:
@@ -640,9 +649,12 @@ TAKEN: tuple[Timed, ...] = (
           "round_f64", sizes=ONE_NUMBER),
     Timed("round", "np.around(x, 1)", "zero-dimensional float64", partial(_one_float, np.array), lambda x: np.around(x, 1),
           "round_f64", sizes=ONE_NUMBER),
-    Timed("inplace", "w -= b", "float64", _two_floats, _subtract_in_place, SUBTRACT_IN_PLACE,
-          min_n=INPLACE_MIN_N),
-    Timed("inplace", "w += b", "float64", _two_floats, _add_in_place, ADD_IN_PLACE, min_n=INPLACE_MIN_N),
+    Timed("inplace", "w -= b", "float64", _two_floats, _subtract_in_place, SUBTRACT_IN_PLACE_F64,
+          min_n=INPLACE_MIN_N_F64),
+    Timed("inplace", "w += b", "float64", _two_floats, _add_in_place, ADD_IN_PLACE_F64, min_n=INPLACE_MIN_N_F64),
+    Timed("inplace", "w -= b", "float32", _two_float32s, _subtract_in_place, SUBTRACT_IN_PLACE_F32,
+          min_n=INPLACE_MIN_N_F32),
+    Timed("inplace", "w += b", "float32", _two_float32s, _add_in_place, ADD_IN_PLACE_F32, min_n=INPLACE_MIN_N_F32),
     Timed("median", "np.median(x)", "float64", partial(_floats, np.float64), np.median, "median_f64"),
     Timed("compress", "x[mask]", "float32, half selected", partial(_masked, np.float32, HALF), lambda x, m: x[m], "compress_f32"),
     Timed("compress", "x[mask]", "float64, half selected", partial(_masked, np.float64, HALF), lambda x, m: x[m], "compress_f64"),
@@ -790,8 +802,7 @@ LEFT: tuple[Timed, ...] = (
     Timed("median", "np.median(x)", "float32", partial(_floats, np.float32), np.median, None),
     Timed("inplace", "a + b", "float64", _two_floats, np.add, None),
     Timed("inplace", "w -= 0.5", "float64", partial(_floats, np.float64), _subtract_scalar, None),
-    Timed("inplace", "w -= b", "float32", lambda n: tuple(a.astype(np.float32) for a in _two_floats(n)),
-          _subtract_in_place, None),
+    Timed("inplace", "a + b", "float32", _two_float32s, np.add, None),
     Timed("astype", "x.astype(np.float64)", "uint8", _bytes, lambda x: x.astype(np.float64), None),
     Timed("sum", "np.sum(x)", "int64", partial(_ints, np.int64), np.sum, None),
     Timed("sum", "np.sum(x[::2])", "float32, strided", partial(_floats, np.float32), lambda x: np.sum(x[::2]), None),

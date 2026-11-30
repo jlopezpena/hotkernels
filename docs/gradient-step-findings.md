@@ -17,6 +17,7 @@ takes 0.45 to 0.53 ms a step inside the training loop against 0.08 ms timed alon
 - **Fusion would save little more.** A fused single pass with the same prefetch trains in 212 ms against the two passes' 220 ms, 4%. With Accelerate on one thread, where nothing slows the subtraction, the fused pass saves 35 µs a step, 6.6 ms of a 170 ms training.
 - **A caching allocator gains nothing.** macOS already hands the 1.6 MB temporary back without page faults; a cache installed through NumPy's allocator interface (NEP 49) made both applications neither faster nor slower.
 - **No hook can fuse the statement.** CPython gives an extension no way to see the operand the result of `lr * g` is about to be subtracted from, and a lazy result is unsound for a real `ndarray`. When the subtraction runs, the multiply is done and its temporary is about to be freed: there is nothing left to save ([below](#can-a-hook-fuse-the-statement)).
+- **float32 meets the same cost, once Accelerate threads the product.** It multiplies a float32 matrix of 784 × 256 by a batch of 128 on one thread, so there is nothing to remove at `mlp_train`'s size; at 784 × 1,024 it threads, and `w -= b` takes 1.43 ms on NumPy against 124 µs with the loop. The loops take float32 too, from 65,536 elements ([below](#float32)).
 - **The accumulations of `min_char_rnn` are a different case.** Its arrays are small enough that Accelerate stays on one thread, so the prefetching loop changes nothing there. Fusing `dW += np.dot(a, b.T)` would save half of each such statement, up to about 80 ms of a 289 ms run, and is not reachable from a hook for the same reason; `mem += dparam * dparam` would save 0.2 ms.
 
 ## Where the time goes
@@ -184,7 +185,7 @@ The loop is not installed on x86-64. The effect it removes was found on the Appl
 ### What is not proposed
 
 - **Other in-place ufuncs.** `w *= 0.9` or `probs /= s` on an array a threaded product has just read would pay the same cost. The two operations of the gradient step are taken first; the rest wait for a program that needs them ([issue 202](https://github.com/sofeikov/hotkernels/issues/202)).
-- **`float32`.** No application in the study trains in `float32` ([issue 203](https://github.com/sofeikov/hotkernels/issues/203)).
+- **`float32`.** No application in the study trains in `float32` ([issue 203](https://github.com/sofeikov/hotkernels/issues/203)). Measured afterwards and taken: see [float32](#float32).
 - **Setting Accelerate's threads.** See above.
 
 ## What changed in the building
@@ -201,20 +202,63 @@ The loop is not installed on x86-64. The effect it removes was found on the Appl
 | 524,288 | 1.04x | 1.03x to 1.06x |
 | 1,048,576 | 1.02x | 1.02x |
 
-The cost the loop removes was not seen below a matrix of 784 × 256 (200,704 elements): a 256 × 256 product (65,536) runs on one thread. So the hooks take 131,072 elements (1 MB) or more, and smaller arrays go to NumPy's loop with nothing but the hook's test added. `uv run delivery time --only inplace` then has no row slower than NumPy, at a load average of 23: at 16 and 4,096 elements the calls are NumPy's, within 0.5% of plain NumPy, and at 1,048,576 the loop is 1.01x for both. `a + b`, `w -= 0.5` and `w -= b` on float32, which pass the hook to NumPy, are within -1.8% to +0.7% at every size.
+The cost the loop removes was not seen below a matrix of 784 × 256 (200,704 elements): a 256 × 256 product (65,536) runs on one thread. So the hooks take 131,072 elements (1 MB) or more, and smaller arrays go to NumPy's loop with nothing but the hook's test added. `uv run delivery time --only inplace` then has no row slower than NumPy, at a load average of 23: at 16 and 4,096 elements the calls are NumPy's, within 0.5% of plain NumPy, and at 1,048,576 the loop is 1.01x for both. `a + b`, `w -= 0.5` and, before the float32 loops were built, `w -= b` on float32, which pass the hook to NumPy, are within -1.8% to +0.7% at every size.
 
 **Three things the design did not say.** A dimension of one element may reach a loop with steps of zero, since its step means nothing; such a call is now below the minimum anyway. A reduction down the rows of a matrix, `np.add.reduce(m, axis=0)`, adds row after row into its result in place, and the loop takes those rows when they are long enough, with NumPy's result. And the report's line under the table now says why the two rows show no calls left to NumPy.
 
 **In the application.** With the hooks built, `mlp_train`'s update of `w1` as written, with hotkernels installed, is the row "as written, hotkernels installed" of the study: 93 µs a step against 457 µs on plain NumPy, and the whole training 141 ms against 263 ms, at a load average of about 10, the trained weights identical. The training gains more than the update of `w1` alone, because the in-place add NumPy's elision makes in `x.T @ dhidden + PENALTY * w1`, into the product a threaded `x.T @ dhidden` has just written, is taken too. `uv run --group apps delivery apps --only mlp_train`, at a load average of about 17: 260.5 ms on plain NumPy, 152.9 ms after `install()`, 1.70x, results identical, where the applications study recorded 1.08x; the hooks took 188 calls each of `x += y` and `x -= y`. `min_char_rnn`, whose arrays are under the minimum, took no call and did not change (301.5 ms and 293.7 ms, within the noise of that load).
 
+## float32
+
+[Issue 203](https://github.com/sofeikov/hotkernels/issues/203) asked whether a float32 training loop meets the same cost after a threaded `sgemm`. It does, but at larger sizes than float64 at the same batch, and the loops now take float32 too.
+
+**Where it shows.** The fifth measurement of the study, `uv run --group apps delivery gradient-step --only after_product`, times an in-place statement alone, with nothing done to `w` before each call and after `x @ w`, on plain NumPy and with hotkernels installed, in blocks of 40 calls that alternate, median of 120 each. Load average 21 at the start:
+
+| Statement | Type | `w` | Batch | Before each call | NumPy | Installed | Faster by |
+|---|---|---|---|---|---|---|---|
+| `w -= b` | float64 | 784 × 256 | 128 | nothing | 50.9 µs | 49.3 µs | 1.03x |
+| `w -= b` | float64 | 784 × 256 | 128 | `x @ w` | 451 µs | 59.3 µs | 7.60x |
+| `w -= b` | float32 | 784 × 256 | 128 | nothing | 24.9 µs | 24.0 µs | 1.04x |
+| `w -= b` | float32 | 784 × 256 | 128 | `x @ w` | 25.6 µs | 25.5 µs | 1.01x |
+| `w -= b` | float32 | 784 × 1,024 | 128 | nothing | 110 µs | 106 µs | 1.03x |
+| `w -= b` | float32 | 784 × 1,024 | 128 | `x @ w` | 1.43 ms | 124 µs | 11.51x |
+| `w += b` | float32 | 784 × 1,024 | 128 | nothing | 117 µs | 110 µs | 1.06x |
+| `w += b` | float32 | 784 × 1,024 | 128 | `x @ w` | 1.45 ms | 124 µs | 11.67x |
+| `w -= b` | float32 | 256 × 256 | 2,048 | nothing | 8.17 µs | 8.12 µs | 1.01x |
+| `w -= b` | float32 | 256 × 256 | 2,048 | `x @ w` | 29.2 µs | 11.2 µs | 2.62x |
+
+Accelerate multiplies a float32 matrix of 784 × 256 by a batch of 128 on one thread: the product takes 49 µs with `VECLIB_MAXIMUM_THREADS=1` and without it, where the float64 product takes 118 µs on several threads and 169 µs on one. With a batch of 128 the cost appeared from 1,536 × 512 (786,432 elements) and not at 1,024 × 512 or 2,048 × 256 (524,288). Whether Accelerate threads depends on the batch too: with 1,024 rows it threads a product by 512 × 256 (131,072 elements), and `w -= b` then took 72 µs on NumPy against 20 µs with the loop; with 2,048 rows, by 256 × 256 (65,536), as in the table.
+
+Before the loops were built, the study's loop rewritten for float32 (32 elements per line, called through `ctypes`) gave the same picture against NumPy's loop: no difference at 784 × 256 after the product (28.8 µs and 29.8 µs), 843 µs against 166 µs at 2,048 × 512, at a load average of about 45.
+
+**Inside a training loop.** `mlp_train`'s loop with every array float32, written outside the study's code, three trainings each way alternating, best, at a load average of about 55: with 256 hidden units, 103.0 ms on plain NumPy and 98.1 ms installed, the update of `w1` 26.2 µs and 24.9 µs a step, which is no gain beyond the noise; with 1,024 hidden units, 561.0 ms against 360.1 ms, the update of `w1` 834 µs against 119 µs a step. The trained weights were identical.
+
+**The minimum size.** The cost has been seen from 65,536 float32 elements, with a large enough batch. On arrays alone, with nothing before them, from Python, five blocks alternating, at a load average of 9 to 12, with the loop built to take every size from 16,384:
+
+| Elements | `w -= b`, float32 |
+|---|---|
+| 32,768 | 0.98x |
+| 65,536 | 1.01x to 1.03x |
+| 98,304 | 1.00x |
+| 131,072 | 1.01x |
+| 196,608 | 1.02x |
+| 262,144 | 1.03x |
+| 524,288 | 1.07x |
+| 1,048,576 | 1.06x |
+
+Up to 16,384 elements the ufunc lane serves the call with NumPy's own loop before it reaches this one. So the float32 loops take 65,536 elements (256 KB) or more, and smaller arrays go to NumPy's loop. `uv run delivery time --only inplace`, at a load average of 51: at 1,048,576 elements 1.04x for `w -= b` and 1.05x for `w += b` on float32, and `a + b` on float32, which passes the hook to NumPy, within 0.1%.
+
+**float64 below its minimum.** The same large batch threads a float64 product by 256 × 256 too, under the float64 loops' minimum of 131,072: after it, `w -= b` took 62.5 µs on NumPy against 31.7 µs with the study's loop, called through `ctypes`, at a load average of 55. The float64 minimum is left as it was built; lowering it would trade a loss of 1% to 2% on arrays in the cache at those sizes for a gain after a product with a batch of thousands of rows.
+
 ## Running it
 
 ```bash
-uv run --group apps delivery gradient-step                            # the four measurements
+uv run --group apps delivery gradient-step                            # the five measurements
+uv run --group apps delivery gradient-step --only after_product       # one of them
 VECLIB_MAXIMUM_THREADS=1 uv run --group apps delivery gradient-step   # with Accelerate on one thread
 ```
 
-The study's code is in `delivery/gradient_step/`: `study.py` makes the measurements, `loops.c` holds the NEON loops it compares with NumPy's, and `allocator.c` the caching allocator. It runs on macOS on ARM64 only and takes about a minute.
+The study's code is in `delivery/gradient_step/`: `study.py` makes the measurements, `loops.c` holds the NEON loops it compares with NumPy's, and `allocator.c` the caching allocator. It runs on macOS on ARM64 only and takes about a minute. `--only` takes `in_loop`, `after_reader`, `allocator`, `accumulations` or `after_product`.
 
 ## Limits
 
