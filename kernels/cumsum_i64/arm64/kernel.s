@@ -10,6 +10,12 @@
 // Blocks of four vectors. The four steps of a block are prefix-summed from the
 // block's inputs only, so they do not wait for the running sum; v16 carries the
 // last output vector and advances by one add per block.
+//
+// out may be x itself. Every block loads all eight of its elements, the
+// overlapping loads included, before its stores, the scalar steps load before
+// they store, and no element is loaded again after it is stored, so in place
+// each output is computed from the input as it was. The binding relies on this
+// for np.cumsum(x, out=x); out overlapping x in part is not allowed.
 .text
 .globl _cumsum_i64
 .p2align 2

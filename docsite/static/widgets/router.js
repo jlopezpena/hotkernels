@@ -293,6 +293,26 @@ const STATEMENTS = [
         checks: (c) => common(c, { layout: "x is contiguous (any shape)", given: ["axis, dtype and out are all None"] }) },
     ],
   },
+  { // hook_method.c method_cumsum and cumsum_output_fits; the float kernels only under install(inexact=True).
+    family: COUNT, code: "np.cumsum(x, out=o)", array: "x",
+    types: [T("int64", kernel("cumsum_i64")), T("bool", kernel("cumsum_bool"), { given: ["o is int64, NumPy's result type for a mask", "every byte is 0 or 1 (x is read once to check)"] }),
+      T("float32", inexactKernel("cumsum_f32")), T("float64", inexactKernel("cumsum_f64")), OTHER],
+    typeText: "a kernel is installed for the element type: int64 and bool, or float32 and float64 after install(inexact=True)",
+    extra: { label: "Installed with", options: [{ label: "install()", ok: true }, { label: "install(inexact=True)", ok: true, inexact: true }] },
+    path: [
+      { hook: "method", via: "np.cumsum(x, out=o) is a Python function that calls x.cumsum(axis=None, dtype=None, out=o).",
+        checks: (c) => common(c, { layout: "x is contiguous (any shape)", given: ["axis and dtype are None", "o is exactly an ndarray, one-dimensional, contiguous and writable, of x's element count and of the result's element type", "o shares no byte with x (x itself as o is the statement np.cumsum(x, out=x)); the call returns o"] }) },
+    ],
+  },
+  { // hook_method.c cumsum_output_fits: in place for int64 only.
+    family: COUNT, code: "np.cumsum(x, out=x)", array: "x",
+    types: [T("int64", kernel("cumsum_i64", "in place")), OTHER],
+    typeText: "elements are int64: both int64 kernels load each element before the store that overwrites it. A float kernel may sum a stretch again from x after storing it, and a bool x is not of its int64 result's type",
+    path: [
+      { hook: "method", via: "np.cumsum(x, out=x) is a Python function that calls x.cumsum(axis=None, dtype=None, out=x).",
+        checks: (c) => common(c, { layout: "x is contiguous and one-dimensional, as NumPy requires of out", given: ["axis and dtype are None", "x is writable; the call returns x"] }) },
+    ],
+  },
   { // hook_function.c try_bincount and bincount_codes.
     family: COUNT, code: "np.bincount(x)", array: "x",
     types: [T("uint8", kernel("bincount_u8")),
