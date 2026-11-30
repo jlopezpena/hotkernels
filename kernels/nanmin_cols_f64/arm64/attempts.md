@@ -1,8 +1,8 @@
 # nanmin_cols_f64 attempts (arm64)
 
-There is no `kernel.s` beside this log: on ARM64 the kernel ships as its naive C for now. No assembly has been tried yet; the one attempt is the C itself.
+Attempt 1 is the naive C, which shipped on ARM64 until the assembly beside this log ([issue 212](https://github.com/sofeikov/hotkernels/issues/212)). It carries 32 columns at once, a row at a time, which keeps bottleneck's order within each column and lets clang make vector code of the row: three operations per vector (compare, select, and an OR for the "found" flag). The target the issue set was NumPy's `np.fmin.reduce` along axis 0, 1.5x faster than the C.
 
-The naive C carries 32 columns at once, a row at a time, which keeps bottleneck's order within each column and lets clang make vector code of the row. Its speed against bottleneck, from the prototype it was taken from, is in [docs/bottleneck-design.md](../../../docs/bottleneck-design.md#a-prototype): 3.3x to 7.1x at 252 × 4,789 on an Apple M1 Pro. An assembly run starts once `spec.py` and `naive.c` are on `main`; for `nanmin` and `nanmax` the target is NumPy's `np.fmin.reduce`, which is 1.5x faster than this C along axis 0.
+Attempts 2 on are assembly, all on the Apple M1 Pro (macOS), native, with other jobs on the machine (other agents, CI runners): the load average is given with each figure. The kernel is a fast pass of one `fminnm` per vector, and an exact pass (`fcmge` and `bit`, bottleneck's test) for the few results `fminnm` cannot give: see the header of `kernel.s`.
 
 ## 1. The naive C: 32 columns at a time, a row at a time
 
@@ -106,3 +106,62 @@ The naive C carries 32 columns at once, a row at a time, which keeps bottleneck'
 - **check:** pass
 - **compare:** significantly slower, 0.857x [0.851 – 0.864], load average 12 to 21: 0.73x to 0.95x everywhere, 0.62x C-ordered beyond the caches. The `prfm` take load slots from a loop that is bound by its loads.
 - **Kept:** no
+
+## Final result (after attempt 13)
+
+`uv run judge run nanmin_cols_f64` at a load average of 20.6 falling to 8.1: check PASS (158,874 cases). Overall 3.81x [3.81 – 3.82] over the naive C and 16.1x [16.10 – 16.14] over NumPy's `np.nanmin(view, axis=0)` across the three timed scalar sets.
+
+Default scalar set (37 columns, C-ordered):
+
+| n | kernel | naive C | speedup | NumPy | speedup |
+|---|---|---|---|---|---|
+| 16 | 1.3 ns | 2.1 ns | 1.59x [1.59 – 1.59] | 218.7 ns | 166x [166 – 166] |
+| 64 | 5.9 ns | 39.5 ns | 6.66x [6.63 – 6.69] | 4.2 us | 703x [700 – 704] |
+| 256 | 21.4 ns | 128.2 ns | 5.98x [5.92 – 6.03] | 4.2 us | 198x [196 – 199] |
+| 1,024 | 74.1 ns | 376.8 ns | 5.08x [5.07 – 5.09] | 4.6 us | 61.7x [61.54 – 61.98] |
+| 4,096 | 289.2 ns | 1.4 us | 4.98x [4.94 – 5.02] | 6.0 us | 20.8x [20.62 – 20.93] |
+| 16,384 | 1.1 us | 5.4 us | 4.95x [4.94 – 4.97] | 11.5 us | 10.5x [10.46 – 10.51] |
+| 65,536 | 7.3 us | 22.4 us | 3.09x [3.08 – 3.10] | 32.4 us | 4.46x [4.45 – 4.47] |
+| 262,144 | 29.2 us | 91.4 us | 3.13x [3.11 – 3.16] | 119.3 us | 4.09x [4.07 – 4.12] |
+| 1,048,576 | 123.4 us | 389.4 us | 3.15x [3.11 – 3.19] | 476.8 us | 3.86x [3.82 – 3.89] |
+| 4,194,304 | 563.6 us | 3.27 ms | 5.81x [5.59 – 5.89] | 1.85 ms | 3.29x [3.24 – 3.34] |
+| 16,777,216 | 2.40 ms | 15.57 ms | 6.48x [6.40 – 6.57] | 7.11 ms | 2.96x [2.93 – 3.00] |
+| overall | | | 4.29x [4.28 – 4.30] | | 20.1x [20.02 – 20.11] |
+
+64 columns, C-ordered (`c_64`):
+
+| n | kernel | naive C | speedup | NumPy | speedup |
+|---|---|---|---|---|---|
+| 16 | 1.3 ns | 2.1 ns | 1.59x [1.59 – 1.59] | 217.0 ns | 165x [165 – 165] |
+| 64 | 8.9 ns | 44.6 ns | 5.02x [5.01 – 5.02] | 4.2 us | 473x [472 – 474] |
+| 256 | 25.9 ns | 90.2 ns | 3.49x [3.47 – 3.50] | 4.2 us | 162x [162 – 163] |
+| 1,024 | 70.7 ns | 301.5 ns | 4.27x [4.22 – 4.29] | 4.6 us | 65.3x [64.61 – 65.77] |
+| 4,096 | 239.9 ns | 1.1 us | 4.52x [4.52 – 4.53] | 5.6 us | 23.5x [23.44 – 23.52] |
+| 16,384 | 967.9 ns | 4.3 us | 4.42x [4.41 – 4.44] | 10.1 us | 10.4x [10.39 – 10.47] |
+| 65,536 | 6.6 us | 16.9 us | 2.55x [2.55 – 2.56] | 25.8 us | 3.90x [3.89 – 3.91] |
+| 262,144 | 26.5 us | 67.7 us | 2.55x [2.55 – 2.56] | 88.9 us | 3.36x [3.35 – 3.36] |
+| 1,048,576 | 109.1 us | 267.5 us | 2.45x [2.44 – 2.47] | 331.8 us | 3.04x [3.03 – 3.07] |
+| 4,194,304 | 552.0 us | 1.45 ms | 2.63x [2.61 – 2.66] | 1.31 ms | 2.37x [2.36 – 2.38] |
+| 16,777,216 | 2.49 ms | 6.44 ms | 2.59x [2.56 – 2.61] | 5.17 ms | 2.08x [2.05 – 2.10] |
+| overall | | | 3.11x [3.10 – 3.11] | | 17.2x [17.20 – 17.25] |
+
+Rolling windows of 64 columns (`win_64`):
+
+| n | kernel | naive C | speedup | NumPy | speedup |
+|---|---|---|---|---|---|
+| 16 | 1.3 ns | 2.1 ns | 1.59x [1.59 – 1.59] | 217.6 ns | 165x [165 – 165] |
+| 64 | 8.9 ns | 44.6 ns | 5.01x [5.01 – 5.02] | 4.2 us | 471x [470 – 472] |
+| 256 | 700.5 ns | 3.2 us | 4.55x [4.53 – 4.55] | 8.2 us | 11.7x [11.63 – 11.68] |
+| 1,024 | 3.3 us | 15.3 us | 4.62x [4.59 – 4.63] | 23.3 us | 7.06x [7.01 – 7.10] |
+| 4,096 | 14.5 us | 66.3 us | 4.57x [4.57 – 4.58] | 83.6 us | 5.76x [5.75 – 5.78] |
+| 16,384 | 59.8 us | 270.2 us | 4.52x [4.52 – 4.52] | 326.4 us | 5.46x [5.45 – 5.47] |
+| 65,536 | 235.7 us | 1.06 ms | 4.48x [4.47 – 4.50] | 1.27 ms | 5.38x [5.35 – 5.41] |
+| 262,144 | 953.4 us | 4.27 ms | 4.48x [4.41 – 4.53] | 5.08 ms | 5.32x [5.24 – 5.38] |
+| 1,048,576 | 3.91 ms | 17.52 ms | 4.48x [4.47 – 4.52] | 20.50 ms | 5.24x [5.23 – 5.28] |
+| 4,194,304 | 15.39 ms | 70.04 ms | 4.55x [4.51 – 4.59] | 80.92 ms | 5.26x [5.22 – 5.31] |
+| 16,777,216 | 61.88 ms | 280.69 ms | 4.54x [4.51 – 4.55] | 325.87 ms | 5.27x [5.24 – 5.28] |
+| overall | | | 4.16x [4.15 – 4.17] | | 12.1x [12.11 – 12.15] |
+
+With the output 16 bytes behind the input (the second table of `run`), the kernel is 1.03x [1.03 – 1.03] the speed of the output placed clear, so the placement costs nothing.
+
+Where the time goes: in the first-level cache the fast pass runs at about 0.06 ns per element, near three vector loads a cycle, which is this core's limit; rolling windows (whose rows overlap, so the matrix stays in the caches) run there at every size. A matrix in the second-level cache runs at about 0.1 ns per element, one larger than the caches at about 0.13 to 0.15 ns. Under 256 elements a call is a few rows, and the fixed costs (two `udiv`, two reads of FPSR, a pass over `out` looking for results the exact pass must redo) are most of it.
