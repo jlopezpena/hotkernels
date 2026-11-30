@@ -76,6 +76,7 @@ typedef enum {
     HK_CUMSUM_ROWS_F64, HK_CUMPROD_ROWS_F64, HK_CUMMAX_ROWS_F64, HK_CUMFMAX_ROWS_F64,
     HK_ARGMAX_ROWS_F32, HK_ARGMAX_ROWS_F64, HK_ARGMIN_ROWS_F32, HK_ARGMIN_ROWS_F64,
     HK_ADD_INPLACE_F64, HK_SUBTRACT_INPLACE_F64, HK_ADD_INPLACE_F32, HK_SUBTRACT_INPLACE_F32,
+    HK_MULTIPLY_INPLACE_F64, HK_DIVIDE_INPLACE_F64,
     // Not a loop of the binding's own: NumPy's inner loops, called directly
     // for elementwise ufunc calls on small arrays (hook_ufunc.c).
     HK_UFUNC_LANE,

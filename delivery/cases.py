@@ -5715,20 +5715,31 @@ def unique_cases() -> Iterator[Case]:
     yield from _unique_layout_cases()
 # ---------------------------------------------------------------- inplace
 
-# The binding's loops for adds and subtracts whose output is their first
-# input, on ARM64 (hook_loop.c), by operation and element type. Elsewhere
-# they are not built and every call is NumPy's.
+# The binding's loops for adds, subtracts, multiplies and divides whose
+# output is their first input, on ARM64 (hook_loop.c), by operation and
+# element type. Elsewhere they are not built and every call is NumPy's.
 INPLACE_KERNELS = {
     ("add", "f64"): "add_inplace_f64", ("subtract", "f64"): "subtract_inplace_f64",
     ("add", "f32"): "add_inplace_f32", ("subtract", "f32"): "subtract_inplace_f32",
+    ("multiply", "f64"): "multiply_inplace_f64", ("divide", "f64"): "divide_inplace_f64",
 }
-# The operations and the element types the loops take.
-INPLACE_OPERATIONS = ("add", "subtract")
-INPLACE_DTYPES = ("f64", "f32")
-# The ufunc and the in-place operator of each.
-INPLACE_UFUNCS = {"add": (np.add, operator.iadd), "subtract": (np.subtract, operator.isub)}
-# Element types beside those that the loops must leave to NumPy.
-INPLACE_NEIGHBOURS = ("i64", "i32")
+# The operations, and the element types each one's loops take.
+INPLACE_TYPES = {"add": ("f64", "f32"), "subtract": ("f64", "f32"), "multiply": ("f64",), "divide": ("f64",)}
+# The operations whose loops also take a number for the second operand, which
+# steps by zero: `w *= 0.9`.
+INPLACE_SCALAR_OPERATIONS = ("multiply", "divide")
+# The ufunc, the in-place operator and the operator of each.
+INPLACE_UFUNCS = {
+    "add": (np.add, operator.iadd, operator.add),
+    "subtract": (np.subtract, operator.isub, operator.sub),
+    "multiply": (np.multiply, operator.imul, operator.mul),
+    "divide": (np.divide, operator.itruediv, operator.truediv),
+}
+# The operator's symbol, as the case labels show it.
+INPLACE_SYMBOLS = {"add": "+", "subtract": "-", "multiply": "*", "divide": "/"}
+# Element types every operation's layouts and spellings are swept on: the
+# loops must leave those an operation's loops do not take to NumPy.
+INPLACE_SWEPT_TYPES = ("f64", "f32", "i64", "i32")
 # The fewest elements the loops take, by element type: INPLACE_MIN_N_F64 and
 # INPLACE_MIN_N_F32 in hook_loop.c.
 INPLACE_MIN_N = {"f64": 131072, "f32": 65536}
@@ -5744,8 +5755,26 @@ INPLACE_TAKEN_LAYOUTS = ("contiguous", "rows")
 # be written in place as an operand, and a masked array decides for itself.
 INPLACE_SKIPPED_LAYOUTS = ("list", "zero_d", "masked_array")
 # A value whose sum with itself overflows, by element type, for the cases
-# under np.errstate.
+# under np.errstate; its product with itself overflows too, and its
+# reciprocal is a divisor that overflows a quotient.
 INPLACE_HUGE = {"f64": 1e308, "f32": 3e38}
+# A float64 whose square underflows.
+INPLACE_TINY = 1e-300
+# The numbers the scalar cases multiply and divide by, as their bits where a
+# NaN's payload matters: a plain number, zeros of both signs, infinities, a
+# subnormal number, a huge one, NumPy's NaN, a signalling NaN and a negative
+# quiet NaN with a payload.
+INPLACE_SCALARS = (
+    ("0.375", np.float64(0.375)), ("0.0", np.float64(0.0)), ("-0.0", np.float64(-0.0)),
+    ("inf", np.float64(np.inf)), ("-inf", np.float64(-np.inf)), ("5e-324", np.float64(5e-324)),
+    ("1e308", np.float64(1e308)), ("nan", np.float64(np.nan)),
+    ("signalling NaN", np.uint64(0x7FF4000000000001).view(np.float64)),
+    ("negative NaN with a payload", np.uint64(0xFFF8000000000123).view(np.float64)),
+)
+# Columns of the matrix whose rows are each divided by their own sum, as a
+# softmax does: wider than the float64 loops' minimum, so each row reaches a
+# loop with a number for its second operand.
+INPLACE_WIDE_ROW = 131072 + 17
 # Shape of the matrix of the case that reproduces the gradient step of
 # mlp_train, by element type: a product on several threads, then w -= b.
 # Accelerate multiplies a float32 matrix of 784 x 256 by the batch on one
@@ -5753,6 +5782,8 @@ INPLACE_HUGE = {"f64": 1e308, "f32": 3e38}
 INPLACE_MATRIX = {"f64": (784, 256), "f32": (784, 1024)}
 # Rows of the batch the matrix is multiplied by.
 INPLACE_BATCH = 128
+# The factor of the weight-decay case, `w *= 0.9`.
+INPLACE_DECAY = 0.9
 
 
 def _inplace_sizes(dtype: str) -> tuple[int, ...]:
@@ -5775,8 +5806,8 @@ def _inplace_layout_sizes(dtype: str) -> tuple[int, ...]:
     """Return the sizes of the sweep over layouts and spellings for one element type.
 
     Args:
-        dtype: An element type the loops take, or one of INPLACE_NEIGHBOURS,
-            which is swept at float64's sizes.
+        dtype: One of INPLACE_SWEPT_TYPES: a type without a minimum of its
+            own is swept at float64's sizes.
 
     Returns:
         Empty, the general sizes, and the type's limit and one below it.
@@ -5789,16 +5820,16 @@ def _inplace_expect(operation: str, dtype: str, n: int) -> str | None:
     """Say whether a loop takes a plain in-place call of `operation` on `n` elements of `dtype`.
 
     Args:
-        operation: "add" or "subtract".
+        operation: A key of INPLACE_TYPES.
         dtype: Element type as a spec name.
         n: Element count.
 
     Returns:
         The loop's name, or None where the loops are not built, for an element
-        type they do not take, or when the array has fewer elements than the
-        type's INPLACE_MIN_N.
+        type the operation's loops do not take, or when the array has fewer
+        elements than the type's INPLACE_MIN_N.
     """
-    if not ON_ARM64 or dtype not in INPLACE_DTYPES or n < INPLACE_MIN_N[dtype]:
+    if not ON_ARM64 or dtype not in INPLACE_TYPES[operation] or n < INPLACE_MIN_N[dtype]:
         return None
     return INPLACE_KERNELS[operation, dtype]
 
@@ -5829,7 +5860,7 @@ def _nan_pair(dtype: str, n: int) -> tuple:
 
 
 def _in_place(operation: str, w, b):
-    """Call `w += b` or `w -= b`, and return what the operator returns."""
+    """Call `w += b`, or the in-place operator of another operation, and return what it returns."""
     return INPLACE_UFUNCS[operation][1](w, b)
 
 
@@ -5849,13 +5880,42 @@ def _ufunc_new(operation: str, w, b):
 
 
 def _with_itself(operation: str, w, b):
-    """Call `w += w` or `w -= w`."""
+    """Call `w += w`, or the same of another operation."""
     return INPLACE_UFUNCS[operation][1](w, w)
 
 
 def _scalar(operation: str, w, b):
     """Call `w += 0.375`: a scalar operand steps by zero."""
     return INPLACE_UFUNCS[operation][1](w, INPLACE_SCALAR)
+
+
+def _by_number(operation: str, number: np.float64, w, b):
+    """Call `w *= number`, or the same of another operation; b is not used.
+
+    Args:
+        operation: A key of INPLACE_UFUNCS.
+        number: The second operand, an np.float64 so that its bits reach the
+            loop as they are.
+        w: The array written to.
+        b: Not used.
+
+    Returns:
+        What the operator returns.
+    """
+    return INPLACE_UFUNCS[operation][1](w, number)
+
+
+def _by_row_sums(operation: str, w, b):
+    """Call `m /= m.sum(axis=1, keepdims=True)` on a matrix of two wide rows: each row by its own sum."""
+    rows = w.reshape(2, -1)
+    INPLACE_UFUNCS[operation][1](rows, rows.sum(axis=1, keepdims=True))
+    return w
+
+
+def _wide_rows() -> tuple:
+    """Build the matrix of two rows of INPLACE_WIDE_ROW float64 elements, flattened, and an unused operand."""
+    w = values("f64", 2 * INPLACE_WIDE_ROW, arg="w")
+    return w, w[:1].copy()
 
 
 def _shifted(operation: str, w, b):
@@ -5873,7 +5933,7 @@ def _shifted_back(operation: str, w, b):
 def _elided(operation: str, w, b):
     """Call `(w * 1.0) + b`: NumPy may add into the temporary in place, which the loop then takes."""
     temporary = w * 1.0
-    return temporary + b if operation == "add" else temporary - b
+    return INPLACE_UFUNCS[operation][2](temporary, b)
 
 
 def _reduce(operation: str, w, b):
@@ -5903,7 +5963,7 @@ def _errstate(setting: str, operation: str, w, b):
 
     Args:
         setting: A value np.errstate takes, such as "raise" or "warn".
-        operation: "add" or "subtract".
+        operation: A key of INPLACE_UFUNCS.
         w: The array written to.
         b: The other.
 
@@ -5915,10 +5975,28 @@ def _errstate(setting: str, operation: str, w, b):
 
 
 def _overflowing(operation: str, dtype: str, n: int) -> tuple:
-    """Build operands of a float type whose sum or difference overflows at every third element."""
+    """Build operands of a float type whose sum, difference, product or quotient overflows at every third element."""
     w, b = values(dtype, n, arg="w"), values(dtype, n, arg="b")
-    w[::3] = INPLACE_HUGE[dtype]
-    b[::3] = INPLACE_HUGE[dtype] if operation == "add" else -INPLACE_HUGE[dtype]
+    huge = INPLACE_HUGE[dtype]
+    w[::3] = huge
+    b[::3] = {"add": huge, "subtract": -huge, "multiply": huge, "divide": 1 / huge}[operation]
+    return w, b
+
+
+def _underflowing(n: int) -> tuple:
+    """Build float64 operands whose product underflows, and whose quotient by the second overflows, at every third element."""
+    w, b = values("f64", n, arg="w"), values("f64", n, arg="b")
+    w[::3] = INPLACE_TINY
+    b[::3] = INPLACE_TINY
+    return w, b
+
+
+def _dividing_by_zero(n: int) -> tuple:
+    """Build float64 operands whose second is a zero of either sign at every third element, and the first a zero at every ninth."""
+    w, b = values("f64", n, arg="w"), values("f64", n, arg="b")
+    b[::3] = 0.0
+    b[1::6] = -0.0
+    w[::9] = 0.0
     return w, b
 
 
@@ -5926,7 +6004,7 @@ def _after_product(operation: str, w, b):
     """Multiply a batch by `w` with the BLAS, as a training loop does, then update `w` in place.
 
     Args:
-        operation: "add" or "subtract".
+        operation: A key of INPLACE_UFUNCS.
         w: The weights, of INPLACE_MATRIX's shape for their type.
         b: The update, of the same shape and type.
 
@@ -5939,6 +6017,22 @@ def _after_product(operation: str, w, b):
     return w, product
 
 
+def _decay_after_product(w, b):
+    """Multiply a batch by `w` with the BLAS, then decay `w` in place, `w *= 0.9`: weight decay.
+
+    Args:
+        w: The weights, of INPLACE_MATRIX's float64 shape.
+        b: Not used.
+
+    Returns:
+        w after the decay, and the product.
+    """
+    batch = values("f64", INPLACE_BATCH * w.shape[0], arg="x").reshape(INPLACE_BATCH, w.shape[0])
+    product = batch @ w
+    w *= INPLACE_DECAY
+    return w, product
+
+
 def _matrix_pair(dtype: str) -> tuple:
     """Build the weights and the update of the gradient-step case for one element type."""
     shape = INPLACE_MATRIX[dtype]
@@ -5947,63 +6041,79 @@ def _matrix_pair(dtype: str) -> tuple:
 
 
 def inplace_cases() -> Iterator[Case]:
-    """Yield the cases of float64 and float32 adds and subtracts whose output is their first input.
+    """Yield the cases of adds, subtracts, multiplies and divides whose output is their first input.
 
-    On ARM64 the binding's loops take a call when the output is the first
-    input, all three operands step by one element and the second input is
-    the output or shares no byte with it: `w += b`, `w -= b`,
-    `np.add(w, b, out=w)`, `w += w`, and an add NumPy makes in place into a
-    temporary. A reduction, an accumulation, a scalar, a strided or
-    byte-swapped operand, and every other element type are NumPy's. On other
-    architectures every call is NumPy's.
+    On ARM64 the binding's loops take a call on float64, and for an add or a
+    subtract on float32, when the output is the first input, all three
+    operands step by one element and the second input is the output or
+    shares no byte with it: `w += b`, `w -= b`, `np.multiply(w, b, out=w)`,
+    `w /= w`, and an operation NumPy makes in place into a temporary. A
+    multiply or a divide also takes a number for the second operand, which
+    steps by zero: `w *= 0.9`. A reduction, an accumulation, a number for an
+    add or a subtract, a strided or byte-swapped operand, and every other
+    element type are NumPy's. On other architectures every call is NumPy's.
     """
-    for operation in INPLACE_OPERATIONS:
+    for operation, dtypes in INPLACE_TYPES.items():
         call = partial(_in_place, operation)
-        text = f"w {'+' if operation == 'add' else '-'}= b"
-        for dtype in INPLACE_DTYPES:
+        symbol = INPLACE_SYMBOLS[operation]
+        text = f"w {symbol}= b"
+        for dtype in dtypes:
             yield from _inplace_value_cases(operation, dtype, call, text)
+        if operation in INPLACE_SCALAR_OPERATIONS:
+            yield from _inplace_scalar_cases(operation)
         spellings = (
             (text, call, TAKES),
             (f"np.{operation}(w, b, out=w)", partial(_ufunc_out, operation), TAKES),
-            (f"w {text[2:4]} w", partial(_with_itself, operation), TAKES),
+            (f"w {symbol}= w", partial(_with_itself, operation), TAKES),
             (f"np.{operation}(b, w, out=w)", partial(_ufunc_out_second, operation), NEVER),
             (f"np.{operation}(w, b)", partial(_ufunc_new, operation), NEVER),
-            (f"w {text[2:4]} 0.375", partial(_scalar, operation), NEVER),
+            (f"w {symbol}= 0.375", partial(_scalar, operation),
+             TAKES if operation in INPLACE_SCALAR_OPERATIONS else NEVER),
             (f"np.{operation}.reduce(w)", partial(_reduce, operation), NEVER),
             (f"np.{operation}.accumulate(w)", partial(_accumulate, operation), NEVER),
-            (f"w[1:] {text[2:4]} w[:-1]", partial(_shifted, operation), MAYBE),
+            (f"w[1:] {symbol}= w[:-1]", partial(_shifted, operation), MAYBE),
             (f"np.{operation}(w[:-1], w[1:], out=w[:-1])", partial(_shifted_back, operation), MAYBE),
-            (f"(w * 1.0) {text[2]} b", partial(_elided, operation), MAYBE),
+            (f"(w * 1.0) {symbol} b", partial(_elided, operation), MAYBE),
             (f"np.{operation}.reduce(rows, axis=0)", partial(_column_sums, operation), MAYBE),
-            (f"rows {text[2:4]} b[:{COLUMNS}]", partial(_broadcast_row, operation), MAYBE),
+            (f"rows {symbol}= b[:{COLUMNS}]", partial(_broadcast_row, operation), MAYBE),
         )
-        for dtype in (*INPLACE_DTYPES, *INPLACE_NEIGHBOURS):
+        for dtype in INPLACE_SWEPT_TYPES:
             yield from _inplace_layout_cases(operation, dtype, spellings)
-        for dtype in INPLACE_DTYPES:
+        for dtype in dtypes:
             rows, cols = INPLACE_MATRIX[dtype]
             yield Case("inplace", f"x @ w, then {text}, on {rows} x {cols} {dtype}", partial(_matrix_pair, dtype),
                        partial(_after_product, operation), _inplace_expect(operation, dtype, rows * cols))
             # Large enough for NumPy's elision of temporaries, which may then
-            # add into the temporary in place.
-            yield Case("inplace", f"(w * 1.0) {text[2]} b on {rows} x {cols} {dtype}", partial(_matrix_pair, dtype),
+            # make the operation in place into the temporary.
+            yield Case("inplace", f"(w * 1.0) {symbol} b on {rows} x {cols} {dtype}", partial(_matrix_pair, dtype),
                        partial(_elided, operation), ANY if ON_ARM64 else None)
+    rows, cols = INPLACE_MATRIX["f64"]
+    yield Case("inplace", f"x @ w, then w *= {INPLACE_DECAY}, on {rows} x {cols} f64", partial(_matrix_pair, "f64"),
+               _decay_after_product, _inplace_expect("multiply", "f64", rows * cols))
 
 
 def _inplace_value_cases(operation: str, dtype: str, call: Callable, text: str) -> Iterator[Case]:
-    """Yield the sweep over values of `w += b` or `w -= b` on one float type.
+    """Yield the sweep over values of `w += b`, or the same of another operation, on one float type.
 
     Args:
-        operation: "add" or "subtract".
-        dtype: "f64" or "f32".
+        operation: A key of INPLACE_TYPES.
+        dtype: An element type the operation's loops take.
         call: Runs the in-place operator on (w, b).
         text: The statement, as the case labels show it.
 
     Yields:
         Every value class in either operand at every size of the type's
         sweep, NaNs of unusual payloads in both, and an overflow under each
-        setting of np.errstate.
+        setting of np.errstate; for a multiply, an underflow too, and for a
+        divide, division by zeros of both signs.
     """
     plain, positional = judge_cases.classes(dtype)
+    flagging = [("overflowing every third", partial(_overflowing, operation, dtype))]
+    if operation == "multiply":
+        flagging.append(("underflowing every third", _underflowing))
+    if operation == "divide":
+        flagging.append(("dividing by zero every third", _dividing_by_zero))
+        flagging.append(("overflowing by a tiny divisor every third", _underflowing))
     for n in _inplace_sizes(dtype):
         expect = _inplace_expect(operation, dtype, n)
         for cls in (*plain, *positional):
@@ -6013,17 +6123,67 @@ def _inplace_value_cases(operation: str, dtype: str, call: Callable, text: str) 
                        call, expect)
         yield Case("inplace", f"{text} {dtype} n={n} both=signalling and negative NaNs", partial(_nan_pair, dtype, n),
                    call, expect)
-        for setting in ("raise", "warn", "ignore"):
-            yield Case("inplace", f"np.errstate(all={setting!r}) {text} {dtype} n={n} overflowing every third",
-                       partial(_overflowing, operation, dtype, n), partial(_errstate, setting, operation), expect)
+        for label, make in flagging:
+            for setting in ("raise", "warn", "ignore"):
+                yield Case("inplace", f"np.errstate(all={setting!r}) {text} {dtype} n={n} {label}",
+                           partial(make, n), partial(_errstate, setting, operation), expect)
+
+
+def _inplace_scalar_cases(operation: str) -> Iterator[Case]:
+    """Yield the sweep over values of `w *= number` or `w /= number` on float64.
+
+    Args:
+        operation: One of INPLACE_SCALAR_OPERATIONS.
+
+    Yields:
+        Every value class of w by 0.375, and random w and w with NaNs of
+        unusual payloads by each of INPLACE_SCALARS, at every size of the
+        float64 sweep, each also under np.errstate(all="raise"); and each row
+        of a matrix of two wide rows by its own sum.
+    """
+    symbol = INPLACE_SYMBOLS[operation]
+    plain, positional = judge_cases.classes("f64")
+    for n in _inplace_sizes("f64"):
+        expect = _inplace_expect(operation, "f64", n)
+        by_default = partial(_by_number, operation, np.float64(INPLACE_SCALAR))
+        for cls in (*plain, *positional):
+            yield Case("inplace", f"w {symbol}= {INPLACE_SCALAR} f64 n={n} w={cls}",
+                       partial(_pair, "f64", n, cls, judge_cases.RANDOM), by_default, expect)
+        for label, number in INPLACE_SCALARS:
+            by_number = partial(_by_number, operation, number)
+            yield Case("inplace", f"w {symbol}= {label} f64 n={n}", partial(_pair, "f64", n, judge_cases.RANDOM,
+                       judge_cases.RANDOM), by_number, expect)
+            yield Case("inplace", f"w {symbol}= {label} f64 n={n} w=signalling and negative NaNs",
+                       partial(_nan_pair, "f64", n), by_number, expect)
+            yield Case("inplace", f"np.errstate(all='raise') w {symbol}= {label} f64 n={n}",
+                       partial(_pair, "f64", n, judge_cases.RANDOM, judge_cases.RANDOM),
+                       partial(_errstate_number, operation, number), expect)
+    yield Case("inplace", f"m {symbol}= m.sum(axis=1, keepdims=True) on 2 x {INPLACE_WIDE_ROW} f64", _wide_rows,
+               partial(_by_row_sums, operation), _inplace_expect(operation, "f64", INPLACE_WIDE_ROW))
+
+
+def _errstate_number(operation: str, number: np.float64, w, b):
+    """Call `w *= number`, or the same of another operation, with every floating-point error raised.
+
+    Args:
+        operation: A key of INPLACE_UFUNCS.
+        number: The second operand.
+        w: The array written to.
+        b: Not used.
+
+    Returns:
+        What the operator returns.
+    """
+    with np.errstate(all="raise"):
+        return INPLACE_UFUNCS[operation][1](w, number)
 
 
 def _inplace_layout_cases(operation: str, dtype: str, spellings: tuple) -> Iterator[Case]:
-    """Yield every spelling of an in-place add or subtract on every layout of one element type.
+    """Yield every spelling of an in-place operation on every layout of one element type.
 
     Args:
-        operation: "add" or "subtract".
-        dtype: An element type the loops take, or one of INPLACE_NEIGHBOURS.
+        operation: A key of INPLACE_TYPES.
+        dtype: One of INPLACE_SWEPT_TYPES, taken by the operation's loops or not.
         spellings: (label, call, kind) triples, kind saying whether a loop
             TAKES the plain call, NEVER takes it, or MAYBE does.
 
@@ -6037,8 +6197,8 @@ def _inplace_layout_cases(operation: str, dtype: str, spellings: tuple) -> Itera
                 if variant.name in INPLACE_SKIPPED_LAYOUTS:
                     continue
                 expect = None
-                # A reduction down the rows of a matrix may add each row into
-                # the result in place, which the loop takes.
+                # A reduction down the rows of a matrix may combine each row
+                # into the result in place, which the loop takes.
                 if spelling_call.func is _reduce and variant.dims == 2 and takes:
                     expect = ANY
                 elif kind != NEVER and takes:

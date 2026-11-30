@@ -7,10 +7,11 @@
 // through `steps`, the distance in bytes between consecutive elements of each
 // operand. A scalar bound has a step of zero.
 //
-// On ARM64 the loops of `add` and `subtract` on float64 and float32 are
-// hooked too, for the calls that write their result over their first input:
-// `w -= b`, `w += b`, and the in-place add NumPy substitutes for `t + b` when
-// `t` is a temporary. See docs/gradient-step-findings.md and below.
+// On ARM64 the loops of `add` and `subtract` on float64 and float32, and of
+// `multiply` and `divide` on float64, are hooked too, for the calls that
+// write their result over their first input: `w -= b`, `w += b`, `w *= 0.9`,
+// `w /= s`, and the in-place operation NumPy substitutes for `t + b` when `t`
+// is a temporary. See docs/gradient-step-findings.md and below.
 #include "binding.h"
 
 // Operands of the clip loop, in the order NumPy passes them.
@@ -41,6 +42,7 @@ typedef struct {
 enum {
     LOOP_CLIP_F32, LOOP_CLIP_F64,
     LOOP_ADD_F64, LOOP_SUBTRACT_F64, LOOP_ADD_F32, LOOP_SUBTRACT_F32,
+    LOOP_MULTIPLY_F64, LOOP_DIVIDE_F64,
     LOOP_COUNT
 };
 
@@ -86,7 +88,7 @@ static hk_loop loops[LOOP_COUNT];
 HK_CLIP_LOOP(loop_clip_f32, LOOP_CLIP_F32, clip_f32, HK_CLIP_F32, float)
 HK_CLIP_LOOP(loop_clip_f64, LOOP_CLIP_F64, clip_f64, HK_CLIP_F64, double)
 
-// --------------------------------------------- in-place add and subtract
+// ------------------------------- in-place add, subtract, multiply, divide
 
 #if defined(__aarch64__)
 
@@ -99,13 +101,15 @@ HK_CLIP_LOOP(loop_clip_f64, LOOP_CLIP_F64, clip_f64, HK_CLIP_F64, double)
 // INPLACE_AHEAD bytes ahead for a store (`prfm pstl1keep`), so that it
 // arrives ready to be written. On a line in the cache already they run at
 // about the speed of NumPy's loop. float32 meets the same cost after a
-// float32 product that Accelerate threads.
+// float32 product that Accelerate threads, and so does any other operation
+// that reads an element and writes it back: `w *= 0.9`, `w /= s`.
 //
-// The result is NumPy's bit for bit: the same two elements are added or
-// subtracted, in the same order of operands, by the same instruction
-// (`fadd`, `fsub`), so NaN payloads, signed zeros and the floating-point
-// flags NumPy turns into warnings are the same. A prefetch is a hint, and no
-// prefetch names an address past the end of the output.
+// The result is NumPy's bit for bit: the same two elements are added,
+// subtracted, multiplied or divided, in the same order of operands, by the
+// same instruction (`fadd`, `fsub`, `fmul`, `fdiv`), so NaN payloads, signed
+// zeros and the floating-point flags NumPy turns into warnings are the
+// same. A prefetch is a hint, and no prefetch names an address past the end
+// of the output.
 
 // Bytes in one cache line of the Apple M1: one step of the loop.
 #define INPLACE_LINE 128
@@ -121,7 +125,9 @@ HK_CLIP_LOOP(loop_clip_f64, LOOP_CLIP_F64, clip_f64, HK_CLIP_F64, double)
 // as fast or a little faster: 520 ns against 545 ns at 4,096 elements, and
 // 0.98x to 0.99x of NumPy from 16,384 to 65,536 elements, measured from
 // Python on the Apple M1 Pro. At 131,072 the two were level (0.99x to
-// 1.01x), and above it this loop was 1.01x to 1.07x faster.
+// 1.01x), and above it this loop was 1.01x to 1.07x faster. The multiply and
+// divide loops take the same: on arrays in the cache they were 0.99x to
+// 1.01x of NumPy at 65,536 elements and 1.00x to 1.03x at 131,072.
 #define INPLACE_MIN_N_F64 131072
 // The fewest float32 elements the hook takes: 256 KB. Accelerate threads a
 // float32 product by a matrix this small when the batch is large (2,048 rows
@@ -149,6 +155,8 @@ HK_CLIP_LOOP(loop_clip_f64, LOOP_CLIP_F64, clip_f64, HK_CLIP_F64, double)
 
 HK_ONE(add_one_f64, double, "fadd", "d")
 HK_ONE(subtract_one_f64, double, "fsub", "d")
+HK_ONE(multiply_one_f64, double, "fmul", "d")
+HK_ONE(divide_one_f64, double, "fdiv", "d")
 HK_ONE(add_one_f32, float, "fadd", "s")
 HK_ONE(subtract_one_f32, float, "fsub", "s")
 
@@ -176,31 +184,107 @@ HK_INPLACE(add_inplace_f64, double, vld1q_f64, vst1q_f64, vaddq_f64, add_one_f64
 HK_INPLACE(subtract_inplace_f64, double, vld1q_f64, vst1q_f64, vsubq_f64, subtract_one_f64)
 HK_INPLACE(add_inplace_f32, float, vld1q_f32, vst1q_f32, vaddq_f32, add_one_f32)
 HK_INPLACE(subtract_inplace_f32, float, vld1q_f32, vst1q_f32, vsubq_f32, subtract_one_f32)
+HK_INPLACE(multiply_inplace_f64, double, vld1q_f64, vst1q_f64, vmulq_f64, multiply_one_f64)
+HK_INPLACE(divide_inplace_f64, double, vld1q_f64, vst1q_f64, vdivq_f64, divide_one_f64)
+
+// Defines `function(w, s, n)`, which sets w[i] = w[i] OP s for i < n: the
+// same loop with a number for its second operand, `w *= 0.9`. `vector_type`
+// is the NEON type of a register of `c_type` and `dup` fills one with s.
+//
+// This loop prefetches each line for a store into the second-level cache
+// (`prfm pstl2keep`), not the first. With only the output to read, the
+// first-level prefetch cost it 2% on arrays in the cache (0.97x to 0.98x of
+// NumPy from 32,768 to 262,144 elements, multiplying or dividing), while the
+// second-level one was level with NumPy there (1.00x to 1.05x) and as fast
+// after a threaded product (45 to 53 us against 50 us, 784 x 256), measured
+// from Python on the Apple M1 Pro.
+#define HK_INPLACE_SCALAR(function, c_type, vector_type, load, store, dup, vector, one)       \
+    static void function(c_type *w, c_type s, size_t n) {                                     \
+        const size_t line = INPLACE_LINE / sizeof(c_type);                                    \
+        const size_t lanes = INPLACE_REGISTER / sizeof(c_type);                               \
+        const size_t ahead = INPLACE_AHEAD / sizeof(c_type);                                  \
+        const size_t prefetched = n > ahead ? n - ahead : 0;                                  \
+        const vector_type every = dup(s);                                                     \
+        size_t i = 0;                                                                         \
+        for (; i + line <= n; i += line) {                                                    \
+            if (i < prefetched) __builtin_prefetch(w + i + ahead, 1, 2);                      \
+            for (size_t j = 0; j < line; j += lanes)                                          \
+                store(w + i + j, vector(load(w + i + j), every));                             \
+        }                                                                                     \
+        for (; i < n; i++) w[i] = one(w[i], s);                                               \
+    }
+
+HK_INPLACE_SCALAR(multiply_scalar_inplace_f64, double, float64x2_t, vld1q_f64, vst1q_f64, vdupq_n_f64,
+                  vmulq_f64, multiply_one_f64)
+HK_INPLACE_SCALAR(divide_scalar_inplace_f64, double, float64x2_t, vld1q_f64, vst1q_f64, vdupq_n_f64,
+                  vdivq_f64, divide_one_f64)
+
+// What an in-place loop can take of a call: nothing, a second operand that
+// is an array, or one that is a single number.
+typedef enum { INPLACE_NONE, INPLACE_ARRAY, INPLACE_SCALAR } inplace_form;
+
+// Say whether a binary loop's call is one an in-place loop takes: at least
+// `min_n` elements, the output is the first input, the first input and the
+// output are contiguous, and the second input either is contiguous too and
+// is the output or shares no byte with it, or, when `scalars` is true, steps
+// by zero (a number, or a column broadcast along a row) and shares no byte
+// with the output. NumPy copies an operand that partly overlaps the output
+// before calling a loop, so the tests of overlap only guard against a caller
+// that does not. A reduction steps its accumulator by zero and is never
+// taken.
+static inplace_form inplace_form_of(char **args, npy_intp const *dimensions, npy_intp const *steps,
+                                    npy_intp size, npy_intp min_n, bool scalars) {
+    const npy_intp n = dimensions[0];
+    if (n < min_n || args[BINARY_OUT] != args[BINARY_IN1] || steps[BINARY_IN1] != size ||
+        steps[BINARY_OUT] != size)
+        return INPLACE_NONE;
+    const size_t bytes = (size_t)n * (size_t)size;
+    if (steps[BINARY_IN2] == size &&
+        (args[BINARY_IN2] == args[BINARY_OUT] || hk_disjoint(args[BINARY_IN2], bytes, args[BINARY_OUT], bytes)))
+        return INPLACE_ARRAY;
+    if (scalars && steps[BINARY_IN2] == 0 && hk_disjoint(args[BINARY_IN2], (size_t)size, args[BINARY_OUT], bytes))
+        return INPLACE_SCALAR;
+    return INPLACE_NONE;
+}
 
 // The hook's loop for `function` on elements of `c_type`: taken for `min_n`
-// elements or more when the output is the first input, all three operands
-// are contiguous, and the second input is the output or shares no byte with
-// it. NumPy copies an operand that partly overlaps the output before calling
-// a loop, so the last test only guards against a caller that does not. A
-// reduction steps its accumulator by zero, and goes to NumPy with every
-// strided operand. Calls left to NumPy are not counted: every add and
-// subtract of the type reaches this hook.
+// elements or more when inplace_form_of finds an array for the second
+// operand. Every other call goes to NumPy's loop, among them a number for the
+// second operand (`w -= 0.5`). Calls left to NumPy are not counted: every
+// call of the ufunc on the type reaches this hook.
 #define HK_INPLACE_LOOP(wrapper, index, function, kernel_id, c_type, min_n)                   \
     static void wrapper(char **args, npy_intp const *dimensions, npy_intp const *steps,       \
                         void *data) {                                                        \
-        const npy_intp n = dimensions[0];                                                     \
-        const npy_intp size = (npy_intp)sizeof(c_type);                                       \
-        if (n >= (min_n) && args[BINARY_OUT] == args[BINARY_IN1] &&                           \
-            steps[BINARY_IN1] == size &&                                                      \
-            steps[BINARY_IN2] == size && steps[BINARY_OUT] == size) {                         \
-            const size_t bytes = (size_t)n * sizeof(c_type);                                  \
-            if (args[BINARY_IN2] == args[BINARY_OUT] ||                                       \
-                hk_disjoint(args[BINARY_IN2], bytes, args[BINARY_OUT], bytes)) {              \
-                function((c_type *)args[BINARY_OUT], (const c_type *)args[BINARY_IN2],        \
-                         (size_t)n);                                                          \
-                hk_take(kernel_id);                                                           \
-                return;                                                                       \
-            }                                                                                 \
+        if (inplace_form_of(args, dimensions, steps, (npy_intp)sizeof(c_type), (min_n), false) \
+            == INPLACE_ARRAY) {                                                               \
+            function((c_type *)args[BINARY_OUT], (const c_type *)args[BINARY_IN2],            \
+                     (size_t)dimensions[0]);                                                  \
+            hk_take(kernel_id);                                                               \
+            return;                                                                           \
+        }                                                                                     \
+        loops[index].original(args, dimensions, steps, data);                                 \
+    }
+
+// The same with a number for the second operand taken too, by
+// `scalar_function`: `w *= 0.9`. The number is read once, before the loop.
+#define HK_INPLACE_SCALAR_LOOP(wrapper, index, function, scalar_function, kernel_id, c_type, min_n) \
+    static void wrapper(char **args, npy_intp const *dimensions, npy_intp const *steps,       \
+                        void *data) {                                                        \
+        switch (inplace_form_of(args, dimensions, steps, (npy_intp)sizeof(c_type), (min_n), true)) { \
+        case INPLACE_ARRAY:                                                                   \
+            function((c_type *)args[BINARY_OUT], (const c_type *)args[BINARY_IN2],            \
+                     (size_t)dimensions[0]);                                                  \
+            hk_take(kernel_id);                                                               \
+            return;                                                                           \
+        case INPLACE_SCALAR: {                                                                \
+            c_type s;                                                                         \
+            memcpy(&s, args[BINARY_IN2], sizeof s);                                           \
+            scalar_function((c_type *)args[BINARY_OUT], s, (size_t)dimensions[0]);            \
+            hk_take(kernel_id);                                                               \
+            return;                                                                           \
+        }                                                                                     \
+        case INPLACE_NONE:                                                                    \
+            break;                                                                            \
         }                                                                                     \
         loops[index].original(args, dimensions, steps, data);                                 \
     }
@@ -211,17 +295,25 @@ HK_INPLACE_LOOP(loop_subtract_f64, LOOP_SUBTRACT_F64, subtract_inplace_f64, HK_S
 HK_INPLACE_LOOP(loop_add_f32, LOOP_ADD_F32, add_inplace_f32, HK_ADD_INPLACE_F32, float, INPLACE_MIN_N_F32)
 HK_INPLACE_LOOP(loop_subtract_f32, LOOP_SUBTRACT_F32, subtract_inplace_f32, HK_SUBTRACT_INPLACE_F32, float,
                 INPLACE_MIN_N_F32)
+HK_INPLACE_SCALAR_LOOP(loop_multiply_f64, LOOP_MULTIPLY_F64, multiply_inplace_f64, multiply_scalar_inplace_f64,
+                       HK_MULTIPLY_INPLACE_F64, double, INPLACE_MIN_N_F64)
+HK_INPLACE_SCALAR_LOOP(loop_divide_f64, LOOP_DIVIDE_F64, divide_inplace_f64, divide_scalar_inplace_f64,
+                       HK_DIVIDE_INPLACE_F64, double, INPLACE_MIN_N_F64)
 
 #define LOOP_ADD_F64_WRAPPER loop_add_f64
 #define LOOP_SUBTRACT_F64_WRAPPER loop_subtract_f64
 #define LOOP_ADD_F32_WRAPPER loop_add_f32
 #define LOOP_SUBTRACT_F32_WRAPPER loop_subtract_f32
+#define LOOP_MULTIPLY_F64_WRAPPER loop_multiply_f64
+#define LOOP_DIVIDE_F64_WRAPPER loop_divide_f64
 #else
 // Not installed on other architectures: see docs/gradient-step-findings.md.
 #define LOOP_ADD_F64_WRAPPER NULL
 #define LOOP_SUBTRACT_F64_WRAPPER NULL
 #define LOOP_ADD_F32_WRAPPER NULL
 #define LOOP_SUBTRACT_F32_WRAPPER NULL
+#define LOOP_MULTIPLY_F64_WRAPPER NULL
+#define LOOP_DIVIDE_F64_WRAPPER NULL
 #endif
 
 static hk_loop loops[LOOP_COUNT] = {
@@ -231,6 +323,8 @@ static hk_loop loops[LOOP_COUNT] = {
     [LOOP_SUBTRACT_F64] = {"subtract", BINARY_OPERANDS, NPY_DOUBLE, LOOP_SUBTRACT_F64_WRAPPER, NULL},
     [LOOP_ADD_F32] = {"add", BINARY_OPERANDS, NPY_FLOAT, LOOP_ADD_F32_WRAPPER, NULL},
     [LOOP_SUBTRACT_F32] = {"subtract", BINARY_OPERANDS, NPY_FLOAT, LOOP_SUBTRACT_F32_WRAPPER, NULL},
+    [LOOP_MULTIPLY_F64] = {"multiply", BINARY_OPERANDS, NPY_DOUBLE, LOOP_MULTIPLY_F64_WRAPPER, NULL},
+    [LOOP_DIVIDE_F64] = {"divide", BINARY_OPERANDS, NPY_DOUBLE, LOOP_DIVIDE_F64_WRAPPER, NULL},
 };
 
 // Return the ufunc numpy._core.umath.<name> as a new reference, or NULL with
@@ -290,6 +384,8 @@ hk_hook hk_loop_hooks[] = {
     {"loop.subtract.f64", loop_apply, loop_remove, LOOP_SUBTRACT_F64, false},
     {"loop.add.f32", loop_apply, loop_remove, LOOP_ADD_F32, false},
     {"loop.subtract.f32", loop_apply, loop_remove, LOOP_SUBTRACT_F32, false},
+    {"loop.multiply.f64", loop_apply, loop_remove, LOOP_MULTIPLY_F64, false},
+    {"loop.divide.f64", loop_apply, loop_remove, LOOP_DIVIDE_F64, false},
 #endif
     {NULL, NULL, NULL, 0, false},
 };

@@ -49,12 +49,14 @@ BOTTLENECK_PROBE_SEED = 192
 
 # Names platform.machine() gives an ARM64 processor: arm64 on macOS, aarch64 on Linux.
 ARM64_MACHINES = ("arm64", "aarch64")
-# Whether this is an ARM64 machine, where the binding has the in-place add and
-# subtract loops. They are not built for other architectures.
+# Whether this is an ARM64 machine, where the binding has the in-place add,
+# subtract, multiply and divide loops. They are not built for other
+# architectures.
 ON_ARM64 = platform.machine() in ARM64_MACHINES
-# The operation of the in-place add and subtract loops. The binding does not
-# count the calls they leave to NumPy, since every float64 and float32 add and
-# subtract reaches them, so the report leaves that column blank for them.
+# The operation of the in-place loops. The binding does not count the calls
+# they leave to NumPy, since every float64 and float32 add and subtract and
+# every float64 multiply and divide reaches them, so the report leaves that
+# column blank for them.
 INPLACE = "inplace"
 # Why the in-place loops are not installed on another architecture.
 INPLACE_ARM64_ONLY = "ARM64 only: see docs/gradient-step-findings.md"
@@ -368,12 +370,13 @@ def _clip(dtype: type) -> np.ndarray:
 
 
 def _inplace(dtype: type, in_place: Callable[[np.ndarray, np.ndarray], np.ndarray]) -> tuple[bool, np.ndarray]:
-    """Probe an in-place loop: `w += b` or `w -= b` on as many elements as the loop takes at least.
+    """Probe an in-place loop: `w += b`, `w -= b`, `w *= b` or `w /= b` on as many elements as the loop takes at least.
 
     Args:
         dtype: Element type of both arrays, np.float64 or np.float32: a key of
             PROBE_INPLACE_N.
-        in_place: The in-place operator, `operator.iadd` or `operator.isub`.
+        in_place: The in-place operator, `operator.iadd`, `operator.isub`,
+            `operator.imul` or `operator.itruediv`.
 
     Returns:
         Whether the operator returned `w` itself, and `w` afterwards.
@@ -1014,6 +1017,10 @@ HOOKS: tuple[Hook, ...] = (
         Hook("loop.add.f32", INNER_LOOP, (Probe("add_inplace_f32", partial(_inplace, np.float32, operator.iadd)),)),
         Hook("loop.subtract.f32", INNER_LOOP,
              (Probe("subtract_inplace_f32", partial(_inplace, np.float32, operator.isub)),)),
+        Hook("loop.multiply.f64", INNER_LOOP,
+             (Probe("multiply_inplace_f64", partial(_inplace, np.float64, operator.imul)),)),
+        Hook("loop.divide.f64", INNER_LOOP,
+             (Probe("divide_inplace_f64", partial(_inplace, np.float64, operator.itruediv)),)),
     ) if ON_ARM64 else ()),
     Hook("function.argmax", FUNCTION, (
         Probe("argmax_f32", partial(_argext_function, np.float32, np.argmax, 1.0)),
@@ -1264,7 +1271,7 @@ KERNELS: tuple[KernelInfo, ...] = (
     KernelInfo("round_f64", "np.round", "float64", "round", ("function.round", "function.around", "method.round"),
                builtin=True),
     KernelInfo("median_f64", "np.median", "float64", "median", ("function.median",), builtin=True),
-    # Loops built into the binding for adds and subtracts in place, on ARM64.
+    # Loops built into the binding for adds, subtracts, multiplies and divides in place, on ARM64.
     KernelInfo("add_inplace_f64", "x += y", "float64", INPLACE, ("loop.add.f64",),
                unbound_reason=None if ON_ARM64 else INPLACE_ARM64_ONLY, builtin=True),
     KernelInfo("subtract_inplace_f64", "x -= y", "float64", INPLACE, ("loop.subtract.f64",),
@@ -1272,6 +1279,10 @@ KERNELS: tuple[KernelInfo, ...] = (
     KernelInfo("add_inplace_f32", "x += y", "float32", INPLACE, ("loop.add.f32",),
                unbound_reason=None if ON_ARM64 else INPLACE_ARM64_ONLY, builtin=True),
     KernelInfo("subtract_inplace_f32", "x -= y", "float32", INPLACE, ("loop.subtract.f32",),
+               unbound_reason=None if ON_ARM64 else INPLACE_ARM64_ONLY, builtin=True),
+    KernelInfo("multiply_inplace_f64", "x *= y", "float64", INPLACE, ("loop.multiply.f64",),
+               unbound_reason=None if ON_ARM64 else INPLACE_ARM64_ONLY, builtin=True),
+    KernelInfo("divide_inplace_f64", "x /= y", "float64", INPLACE, ("loop.divide.f64",),
                unbound_reason=None if ON_ARM64 else INPLACE_ARM64_ONLY, builtin=True),
     # NumPy's own inner loops, called directly by the ufunc lane for
     # elementwise calls on small arrays: `a + b`, `a > 0`, `np.exp(a)`.
