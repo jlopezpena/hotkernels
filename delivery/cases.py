@@ -2880,8 +2880,344 @@ def _float_sum_cases() -> Iterator[Case]:
                                partial(_float_flags_after, spelling.call), kernel)
 
 
+# ------------------------------------------------------ sum along short rows
+
+# Widest last axis np.sum(x, axis=-1) is taken for: NumPy adds fewer than eight
+# elements from left to right (SUM_ROWS_MAX_COLS in hook_function.c).
+SUM_ROWS_MAX_COLS = 7
+# The loops built into the binding for the sum along short rows, by element type.
+SUM_ROWS_LOOPS = {"f64": "sum_rows_f64", "f32": "sum_rows_f32"}
+# Row widths of the sweep: each width the loop takes, and the two above it,
+# which NumPy adds in another order.
+SUM_ROWS_COLS = tuple(range(1, SUM_ROWS_MAX_COLS + 3))
+# Row counts of the sweep: either side of four float64 and eight float32
+# vector lanes. A further count per width puts the matrix above the size from
+# which the binding releases the interpreter lock (_any_large_rows).
+SUM_ROWS_ROWS = (1, 3, 4, 5, 9)
+# Shapes of the layouts and spellings sweep: rows of two, as in a noise
+# generator's dot products, and of the widest width taken, and one above it.
+SUM_ROWS_LAYOUT_SHAPES = ((100, 2), (9, 3), (100, SUM_ROWS_MAX_COLS), (100, SUM_ROWS_MAX_COLS + 1))
+# Range of the powers of two the elements of the matrices of mixed magnitudes
+# are scaled by: wide enough that an addition rounds in most rows, so that any
+# other order of the additions gives other bits.
+SUM_ROWS_MAGNITUDES = (-30, 30)
+
+
+def _sum_rows_kernel(dtype: str, cols: int) -> str | None:
+    """Return the loop that takes a sum along rows of `cols` elements of `dtype`, or None when NumPy must.
+
+    Args:
+        dtype: Element type as a spec name: "f64" and "f32" have a loop.
+        cols: Elements per row.
+
+    Returns:
+        The loop's name, or None.
+    """
+    return SUM_ROWS_LOOPS.get(dtype) if 1 <= cols <= SUM_ROWS_MAX_COLS else None
+
+
+def _sum_rows_expect(dtype: str, cols: int, maker: Callable[[], np.ndarray]) -> str | None:
+    """Say whether the binding's loop takes a sum along short rows: when NumPy's additions raise no flag it reports.
+
+    An overflow, infinities of both signs and a signalling NaN raise a flag
+    NumPy turns into a warning, and the binding passes such a call on so that
+    the warning and the NaN are NumPy's.
+
+    Args:
+        dtype: "f64" or "f32".
+        cols: Elements per row.
+        maker: Builds the array.
+
+    Returns:
+        The loop's name, or None.
+    """
+    kernel = _sum_rows_kernel(dtype, cols)
+    if kernel is None:
+        return None
+    with np.errstate(all="raise"):
+        try:
+            np.add.reduce(maker(), axis=-1)
+        except FloatingPointError:
+            return None
+    return kernel
+
+
+def _sum_rows_mixed(dtype: str, rows: int, cols: int) -> np.ndarray:
+    """Return a C-ordered matrix of random elements of mixed magnitudes, whose row sums depend on the order.
+
+    Args:
+        dtype: "f64" or "f32".
+        rows: Row count.
+        cols: Elements per row.
+
+    Returns:
+        Normal values each scaled by a power of two from SUM_ROWS_MAGNITUDES.
+    """
+    rng = np.random.default_rng(SEED)
+    scale = np.exp2(rng.integers(*SUM_ROWS_MAGNITUDES, size=(rows, cols)))
+    return (rng.standard_normal((rows, cols)) * scale).astype(np_dtype(dtype))
+
+
+def _sum_rows_cancelling(dtype: str, rows: int, cols: int) -> np.ndarray:
+    """Return a matrix whose rows start with a large element and end with its negation, with ones between.
+
+    From the left the ones are lost against the large element, which then
+    cancels; summed in another order some of them survive.
+
+    Args:
+        dtype: "f64" or "f32".
+        rows: Row count.
+        cols: Elements per row, at least 2.
+
+    Returns:
+        The matrix.
+    """
+    m = _sum_rows_mixed(dtype, rows, cols)
+    m[:, 0] = np.finfo(np_dtype(dtype)).eps ** -1 * 4
+    m[:, 1:-1] = 1.0
+    m[:, -1] = -m[:, 0]
+    return m
+
+
+def _sum_rows_nans(dtype: str, rows: int, cols: int) -> np.ndarray:
+    """Return random rows each holding a quiet NaN and a negative quiet NaN with a payload, in moving places.
+
+    The sum of a row is the NaN its additions meet first, so a loop that added
+    in another order, or swapped an addition's operands, gives other bits.
+
+    Args:
+        dtype: "f64" or "f32".
+        rows: Row count.
+        cols: Elements per row; with one, the negative NaN replaces the other.
+
+    Returns:
+        The matrix.
+    """
+    m = values(dtype, rows * cols, arg="m").reshape(rows, cols).copy()
+    unsigned, _, negative = _UNUSUAL_NANS[m.dtype.itemsize]
+    bits = m.view(unsigned)
+    r = np.arange(rows)
+    bits[r, r % cols] = np.array(np.nan, m.dtype).view(unsigned)
+    bits[r, (r + 1 + r // cols) % cols] = negative
+    return m
+
+
+def _sum_rows_laid_out(build: Callable[[np.ndarray], object], dtype: str, rows: int, cols: int) -> object:
+    """Return a random matrix of `rows` by `cols` as `build` lays it out.
+
+    Args:
+        build: Lays out or wraps a C-ordered matrix.
+        dtype: Element type as a spec name.
+        rows: Row count.
+        cols: Elements per row.
+
+    Returns:
+        What `build` returns.
+    """
+    return build(_argext_matrix(dtype, rows, cols))
+
+
+def _misaligned_matrix(m: np.ndarray) -> np.ndarray:
+    """Return a C-ordered copy of a matrix that starts one byte off any alignment.
+
+    Args:
+        m: A C-ordered matrix.
+
+    Returns:
+        A copy of `m` whose elements are not aligned to their size.
+    """
+    return _misaligned(m.ravel()).reshape(m.shape)
+
+
+def _sum_rows_shaped(dtype: str, shape: tuple[int, ...]) -> np.ndarray:
+    """Return random elements as a C-ordered array of `shape`.
+
+    Args:
+        dtype: Element type as a spec name.
+        shape: The array's shape, of any number of dimensions.
+
+    Returns:
+        The array, of its own memory.
+    """
+    return values(dtype, math.prod(shape), arg="m").reshape(shape).copy()
+
+
+def _sum_rows_out(m: np.ndarray) -> np.ndarray:
+    """Return `np.sum(m, axis=-1, out=o)` into a new array of the result's shape.
+
+    Args:
+        m: The array summed.
+
+    Returns:
+        `o`, as NumPy returns it.
+    """
+    return np.sum(m, axis=-1, out=np.empty(m.shape[:-1], m.dtype))
+
+
+# The spellings of the sum along the last axis that the loop takes. The first
+# two are the ones the sweep over every value runs.
+_SUM_ROWS_TAKING: tuple[tuple[str, Callable], ...] = (
+    ("np.sum(m, axis=-1)", lambda m: np.sum(m, axis=-1)),
+    ("m.sum(axis=-1)", lambda m: m.sum(axis=-1)),
+    ("np.sum(m, axis=1)", lambda m: np.sum(m, axis=1)),
+    ("m.sum(axis=1)", lambda m: m.sum(axis=1)),
+    ("np.sum(m, -1)", lambda m: np.sum(m, -1)),
+    ("m.sum(-1)", lambda m: m.sum(-1)),
+    ("np.sum(a=m, axis=-1)", lambda m: np.sum(a=m, axis=-1)),
+    ("np.sum(m, -1, None, None)", lambda m: np.sum(m, -1, None, None)),
+    ("np.sum(m, axis=-1, dtype=None, out=None)", lambda m: np.sum(m, axis=-1, dtype=None, out=None)),
+    ("m.sum(-1, None, None)", lambda m: m.sum(-1, None, None)),
+    ("m.sum(axis=1, dtype=None, out=None)", lambda m: m.sum(axis=1, dtype=None, out=None)),
+)
+# The spellings the loop must leave to NumPy, whatever the matrix: another
+# axis, an argument the loop does not implement, even at its default, and
+# np.add.reduce, which has no hook.
+_SUM_ROWS_NEVER: tuple[tuple[str, Callable], ...] = (
+    ("np.add.reduce(m, axis=-1)", lambda m: np.add.reduce(m, axis=-1)),
+    ("np.add.reduce(m, -1)", lambda m: np.add.reduce(m, -1)),
+    ("np.sum(m, axis=0)", lambda m: np.sum(m, axis=0)),
+    ("m.sum(axis=-2)", lambda m: m.sum(axis=-2)),
+    ("np.sum(m, axis=None)", lambda m: np.sum(m, axis=None)),
+    ("np.sum(m, axis=(-1,))", lambda m: np.sum(m, axis=(-1,))),
+    ("np.sum(m, axis=np.int64(-1))", lambda m: np.sum(m, axis=np.int64(-1))),
+    ("m.sum(axis=True)", lambda m: m.sum(axis=True)),
+    ("np.sum(m, axis=-1, keepdims=True)", lambda m: np.sum(m, axis=-1, keepdims=True)),
+    ("m.sum(axis=-1, keepdims=False)", lambda m: m.sum(axis=-1, keepdims=False)),
+    ("np.sum(m, axis=-1, dtype=m.dtype)", lambda m: np.sum(m, axis=-1, dtype=m.dtype)),
+    ("m.sum(axis=-1, dtype=np.float64)", lambda m: m.sum(axis=-1, dtype=np.float64)),
+    ("np.sum(m, axis=-1, out=o)", _sum_rows_out),
+    ("np.sum(m, axis=-1, initial=0.0)", lambda m: np.sum(m, axis=-1, initial=0.0)),
+    ("m.sum(axis=-1, initial=1.0)", lambda m: m.sum(axis=-1, initial=1.0)),
+    ("np.sum(m, axis=-1, where=True)", lambda m: np.sum(m, axis=-1, where=True)),
+    ("m.sum(axis=-1, bogus=1)", lambda m: m.sum(axis=-1, bogus=1)),
+    ("np.mean(m, axis=-1)", lambda m: np.mean(m, axis=-1)),
+)
+# Ways a matrix can be laid out or wrapped, built from a C-ordered one, and
+# whether the loop takes it: True, False, or ANY for a wrapper whose own
+# method decides.
+_SUM_ROWS_LAYOUTS: tuple[tuple[str, Callable[[np.ndarray], object], bool | str], ...] = (
+    ("contiguous", np.copy, True),
+    ("readonly", _readonly, True),
+    ("misaligned", _misaligned_matrix, False),
+    ("fortran", np.asfortranarray, False),
+    ("strided rows", lambda m: np.repeat(m, 2, axis=0)[::2], False),
+    ("strided columns", lambda m: np.repeat(m, 2, axis=1)[:, ::2], False),
+    ("reversed rows", lambda m: m[::-1].copy()[::-1], False),
+    ("transposed", lambda m: np.ascontiguousarray(m.T).T, False),
+    ("byteswapped", _byteswapped, False),
+    ("subclass", lambda m: m.copy().view(_Subclass), False),
+    ("memmap", _memmap, False),
+    ("matrix", np.asmatrix, False),
+    ("masked_array", lambda m: np.ma.array(m.copy()), ANY),
+    # np.sum makes an array of a list and reduces it with np.add.reduce,
+    # which has no hook; a list has no sum method and raises.
+    ("list", lambda m: m.tolist(), ANY),
+)
+# Shapes of arrays of more than two dimensions, and the spellings of their last
+# axis: the loop takes any C-ordered array along its last axis.
+SUM_ROWS_CUBE_SHAPES = ((100, 1, 2), (4, 5, 3), (2, 3, 4, SUM_ROWS_MAX_COLS), (5, 4, SUM_ROWS_MAX_COLS + 1),
+                        (0, 3, 2))
+
+
+def _sum_rows_case(label: str, maker: Callable[[], object], call: Callable, expect: str | None) -> Case:
+    """Return one case of the sum along rows, its one argument built by `maker`.
+
+    Args:
+        label: What the call is.
+        maker: Builds the array.
+        call: Makes the call on it.
+        expect: The loop that must take the call, None, or ANY.
+
+    Returns:
+        The case.
+    """
+    return Case("sum", label, partial(_made, maker), call, expect)
+
+
+def _sum_rows_value_cases() -> Iterator[Case]:
+    """Yield every value class of both float types at every width and row count, for the two main spellings."""
+    for dtype in SUM_ROWS_LOOPS:
+        for cols in SUM_ROWS_COLS:
+            for rows in (*SUM_ROWS_ROWS, _any_large_rows(cols)):
+                makers = [(f"{label.split(' ', 1)[1]}", partial(_any_matrix, maker, cols))
+                          for _, _, label, maker in value_arrays(dtype, (rows * cols,), arg="m")]
+                makers += [
+                    ("mixed magnitudes", partial(_sum_rows_mixed, dtype, rows, cols)),
+                    ("all negative zeros", partial(np.full, (rows, cols), -0.0, np_dtype(dtype))),
+                    ("two NaNs a row", partial(_sum_rows_nans, dtype, rows, cols)),
+                    ("signalling and negative NaNs", partial(_any_matrix, partial(unusual_nans, dtype, rows * cols),
+                                                             cols)),
+                ]
+                if cols >= 2:
+                    makers.append(("cancelling", partial(_sum_rows_cancelling, dtype, rows, cols)))
+                for label, maker in makers:
+                    expect = _sum_rows_expect(dtype, cols, maker)
+                    for text, call in _SUM_ROWS_TAKING[:2]:
+                        yield _sum_rows_case(f"{text} {dtype} {rows}x{cols} {label}", maker, call, expect)
+            for text, call in _SUM_ROWS_TAKING[:2]:
+                yield _sum_rows_case(f"{text} {dtype} 0x{cols}", partial(_argext_matrix, dtype, 0, cols), call,
+                                     _sum_rows_kernel(dtype, cols))
+                # NumPy leaves the inexact flag as its additions leave it and
+                # the four flags it reports clear.
+                for cls in (judge_cases.RANDOM, "equal"):
+                    maker = partial(_any_matrix, partial(values, dtype, 100 * cols, cls), cols)
+                    yield _sum_rows_case(f"{text} {dtype} 100x{cols} x={cls} flags after", maker,
+                                         partial(_float_flags_after, call), _sum_rows_kernel(dtype, cols))
+
+
+def _sum_rows_layout_cases() -> Iterator[Case]:
+    """Yield every spelling, every layout, arrays of more dimensions and other element types, at a few shapes."""
+    for dtype in SUM_ROWS_LOOPS:
+        for rows, cols in SUM_ROWS_LAYOUT_SHAPES:
+            shape = f"{rows}x{cols}"
+            expect = _sum_rows_kernel(dtype, cols)
+            matrix = partial(_argext_matrix, dtype, rows, cols)
+            for text, call in _SUM_ROWS_TAKING:
+                yield _sum_rows_case(f"{text} {dtype} {shape}", matrix, call, expect)
+            for text, call in _SUM_ROWS_NEVER:
+                yield _sum_rows_case(f"{text} {dtype} {shape}", matrix, call, None)
+            for layout, build, takes in _SUM_ROWS_LAYOUTS:
+                laid_out = partial(_sum_rows_laid_out, build, dtype, rows, cols)
+                layout_expect = expect if takes is True else (ANY if takes is ANY else None)
+                for text, call in _SUM_ROWS_TAKING[:2]:
+                    yield _sum_rows_case(f"{text} {dtype} {shape} layout={layout}", laid_out, call, layout_expect)
+        for shape in SUM_ROWS_CUBE_SHAPES:
+            cube = partial(_sum_rows_shaped, dtype, shape)
+            label = "x".join(map(str, shape))
+            last = len(shape) - 1
+            taking = (
+                *_SUM_ROWS_TAKING[:2],
+                (f"np.sum(m, {last})", lambda m, axis=last: np.sum(m, axis)),
+                (f"m.sum(axis={last})", lambda m, axis=last: m.sum(axis=axis)),
+            )
+            for text, call in taking:
+                yield _sum_rows_case(f"{text} {dtype} {label}", cube, call, _sum_rows_kernel(dtype, shape[-1]))
+            for text, call in (("np.sum(m, 1)", lambda m: np.sum(m, 1)), ("m.sum(axis=-2)", lambda m: m.sum(axis=-2))):
+                yield _sum_rows_case(f"{text} {dtype} {label}", cube, call, None)
+        for text, call in _SUM_ROWS_TAKING[:2]:
+            for rows, cols in ((3, 0), (0, 0)):
+                yield _sum_rows_case(f"{text} {dtype} {rows}x{cols}", partial(_argext_matrix, dtype, rows, cols),
+                                     call, None)
+    for other in ("i64", "i32", "u8", "bool"):
+        for text, call in _SUM_ROWS_TAKING[:2]:
+            yield _sum_rows_case(f"{text} {other} 9x3", partial(_argext_matrix, other, 9, 3), call, None)
+
+
+def sum_rows_cases() -> Iterator[Case]:
+    """Yield the cases of `sum` along the last axis of an array of rows of a few float elements.
+
+    The function and method hooks take a plain, aligned, C-ordered float32 or
+    float64 array of two or more dimensions whose last axis has 1 to
+    SUM_ROWS_MAX_COLS elements, `axis` -1 or ndim - 1 as a Python int, and
+    `dtype` and `out` absent or None; see the binding's hk_try_sum_rows. A
+    call whose additions raise a flag NumPy reports is NumPy's.
+    """
+    yield from _sum_rows_value_cases()
+    yield from _sum_rows_layout_cases()
+
+
 def sum_cases() -> Iterator[Case]:
-    """Yield the cases of `sum`: on uint8 and on booleans, which one kernel serves, and on floats."""
+    """Yield the cases of `sum`: on uint8 and on booleans, which one kernel serves, on floats, and along short rows."""
     spellings = (
         Spelling("np.sum(x)", np.sum),
         Spelling("x.sum()", lambda x: x.sum()),
@@ -2889,6 +3225,7 @@ def sum_cases() -> Iterator[Case]:
     )
     yield from unary_cases("sum", {"u8": "sum_u8", "bool": "sum_u8"}, ("i8", "u16"), spellings)
     yield from _float_sum_cases()
+    yield from sum_rows_cases()
     # A mask holding a byte other than 0 or 1 counts once per element in NumPy.
     for n, byte, spelling in itertools.product(LAYOUT_SIZES, BAD_MASK_BYTES, spellings[:2]):
         yield Case("sum", f"{spelling.text} bool n={n} mask bytes are {byte}",

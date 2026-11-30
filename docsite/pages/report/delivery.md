@@ -112,6 +112,7 @@ A call passed on by one hook can meet another below it, and the deeper hook make
 | `np.where(mask)`, `np.where(mask, a, b)` | Function | The `nonzero` kernels; `where_f64` |
 | `m.any(axis=1)`, `m.any(axis=0)`; `np.any(m, axis=...)` | Method; function | `any_rows_bool`, `any_cols_bool` |
 | `np.sum(x)`; `x.sum()` | Function; method | The `sum` kernels |
+| `np.sum(x, axis=-1)`; `x.sum(axis=-1)` on rows of 1 to 7 float32 or float64 elements | Function; method | Loops of the binding's, `sum_rows_f64` and `sum_rows_f32` |
 | `np.count_nonzero`, `np.bincount`, `np.histogram`, `np.isin`, `np.interp`, `np.unique` | Function | Each its own kernels |
 | `np.cumsum(x)`, `x.cumsum()`, and with `out=` an array clear of `x` or, on int64, `x` itself | Method | The `cumsum` kernels |
 | `x.astype(np.float32)` | Method | `cast_u8_f32` |
@@ -293,7 +294,7 @@ The judge proves a kernel right as a native function. It says nothing about the 
 | Spellings | Positional, keyword, `out=`, `axis=`, method and function forms |
 | Values | The judge's value classes: NaN, infinities, signed zeros, ties |
 
-That is **427,977 calls over the 24 hooked NumPy operations and bottleneck's four functions** (on each architecture; 96,734 over 15 when the first kernels were bound), and all agree. A quarter of them, 100,657, are elementwise ufunc calls for the ufunc call hook.
+That is **436,501 calls over the 24 hooked NumPy operations and bottleneck's four functions** (on each architecture; 96,734 over 15 when the first kernels were bound), and all agree. A quarter of them, 100,657, are elementwise ufunc calls for the ufunc call hook.
 
 **Each case also states whether a kernel should have run**, and the counters are checked against it. Without that, a check that quietly stopped matching would pass every comparison, since NumPy's fallback is always right, while delivering nothing.
 
