@@ -683,9 +683,8 @@ static HK_NOINLINE PyObject *argext_counted(PyObject *self, PyObject *const *arg
 
 // x.argmax() and x.argmin() on a contiguous float32 or float64 array: the
 // kernel on the whole array, as the function hook calls it for np.argmax(x).
-// The type slot behind the method leaves runs under 128 elements to NumPy,
-// because it has to take the interpreter lock; a method already holds it, so
-// the kernel is called here at every size. m.argmax(axis=1) on a C-ordered
+// Calling it here skips NumPy's call of the type slot, which would take the
+// call as well. m.argmax(axis=1) on a C-ordered
 // float32 or float64 matrix is taken too (hk_try_argext_rows). Every other
 // call of a float32 or float64 array, of any layout or subclass, is passed on
 // and counted once (argext_counted); a call of any other type has no kernel
