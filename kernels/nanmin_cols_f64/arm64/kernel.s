@@ -46,8 +46,8 @@
 // first column, x4 the pass (0 fast, 1 exact), x2 -0.0's bits from the end of
 // the fast pass.
 
-// Bytes of rows per tile: a quarter of the first-level data cache.
-.set TILE_BYTES, 32768
+// Bytes of rows per tile: an eighth of the first-level data cache.
+.set TILE_BYTES, 16384
 // Fewest rows in a tile, for rows wider than TILE_BYTES.
 .set MIN_TILE_ROWS, 8
 // Below this many elements of the matrix the exact pass alone is quicker than

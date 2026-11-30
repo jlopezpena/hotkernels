@@ -35,3 +35,18 @@ The naive C carries 32 columns at once, a row at a time, which keeps bottleneck'
 - **compare:** significantly faster, 1.213x [1.211 – 1.216], load average 6 to 18. Rolling windows 1.38x, default 1.15x, C-ordered 64 columns 1.13x. Under 256 elements (one or a few rows) the exact pass is 0.76x to 0.94x of attempt 2.
 - **Kept:** yes
 - **Notes:** the kernel now reads FPSR twice and may write it twice, as `clip_f64` does.
+
+## 5. Tiles of 16 KB
+
+- **Idea:** half the tile of attempt 2, to see which way the tile size goes.
+- **check:** pass
+- **compare:** significantly faster, 1.020x [1.018 – 1.022], load average 7 to 16. C-ordered 64 columns 1.39x at 4,194,304 elements and 1.59x at 16,777,216 (828 µs to 596 µs, 3.91 ms to 2.47 ms), but 0.92x to 0.93x from 16,384 to 262,144; default 1.07x to 1.08x from 4,194,304; rolling windows unchanged.
+- **Kept:** yes
+- **Notes:** a matrix larger than the caches is read faster in short tiles, one in the second-level cache in long ones.
+
+## 6. Tiles of 64 KB
+
+- **Idea:** the other direction from attempt 5, against it.
+- **check:** pass
+- **compare:** significantly slower, 0.993x [0.990 – 0.996], load average 3 to 15: C-ordered 64 columns 1.04x to 1.05x from 65,536 to 1,048,576 but 0.90x from 4,194,304.
+- **Kept:** no
