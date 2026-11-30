@@ -2379,6 +2379,314 @@ def nonzero_cases() -> Iterator[Case]:
     yield from nonzero_2d_cases()
 
 
+# ------------------------------------------------------------ cumsum, out=
+#
+# np.cumsum(x, out=o) and x.cumsum(out=o) are taken when `o` is a plain,
+# writable, contiguous one-dimensional array of the result's element type and
+# x's element count that shares no byte with x, or for int64 x itself
+# (cumsum_output_fits in hook_method.c). The int64 kernels compute in place;
+# the judge never gives them out = x, so the cases here run it at sizes that
+# reach every path of both architectures' kernels.
+
+# Sizes on either side of the paths of the int64 kernels: from 32,768
+# elements the ARM64 kernel runs its second loop, and the x86-64 kernel runs
+# its narrow version up to 131,071 elements and its wide one from 131,072.
+CUMSUM_PATH_SIZES = (32767, 32768, 32769, 131071, 131072, 131073)
+# Elements from which the x86-64 int64 kernel stores past the caches: 24 MB of
+# output, and a few more so that its last steps run too.
+CUMSUM_STREAM_N = 24 * 1024 * 1024 // 8 + 5
+# Bytes of the boundary the x86-64 kernel aligns its output to, one element
+# at a time, before such stores.
+CUMSUM_STREAM_ALIGN = 32
+# How far past that boundary an output starts, in elements: each makes the
+# kernel store a different number of elements before the aligned ones.
+CUMSUM_STREAM_OFFSETS = (0, 1, 2, 3)
+# Where `out` starts relative to x when the two overlap in part, in elements:
+# one behind, one ahead, and half of ORDINARY_N ahead.
+CUMSUM_OVERLAP_SHIFTS = (1, -1, ORDINARY_N // 2)
+
+
+def _cumsum_result_dtype(x) -> np.dtype:
+    """Return the element type an `out` of cumsum of `x` is given in these cases.
+
+    A boolean array gives np.intp, NumPy's result type for it and the type
+    `out` must have for the binding to take the call. Any other array gets
+    its own type, which NumPy accepts for every type the cases use.
+
+    Args:
+        x: An array, or anything np.asarray accepts.
+
+    Returns:
+        The element type.
+    """
+    dtype = np.asarray(x).dtype
+    return np.dtype(np.intp) if dtype == np.bool_ else dtype
+
+
+def _returned_out(result, out):
+    """Return `result`, which a cumsum given `out` must return as `out` itself.
+
+    Args:
+        result: What the call returned.
+        out: The array passed as `out`.
+
+    Returns:
+        `result`, when it is `out`.
+
+    Raises:
+        AssertionError: When it is another object. NumPy returns `out`, so a
+            run with hotkernels that raises this disagrees with NumPy's.
+    """
+    if result is not out:
+        raise AssertionError("cumsum returned an array other than out")
+    return result
+
+
+def _cumsum_into_fresh(x):
+    """Call `np.cumsum(x, out=o)` into a new array of zeros of the result's type and x's size."""
+    out = np.zeros(np.size(x), _cumsum_result_dtype(x))
+    return _returned_out(np.cumsum(x, out=out), out)
+
+
+def _cumsum_method_into_fresh(x):
+    """Call `x.cumsum(out=o)` into a new array of zeros of the result's type and x's size."""
+    out = np.zeros(np.size(x), _cumsum_result_dtype(x))
+    return _returned_out(x.cumsum(out=out), out)
+
+
+def _cumsum_positional_into_fresh(x):
+    """Call `x.cumsum(None, None, o)`, `out` given by position, into a new array of zeros."""
+    out = np.zeros(np.size(x), _cumsum_result_dtype(x))
+    return _returned_out(x.cumsum(None, None, out), out)
+
+
+def _cumsum_keywords_into_fresh(x):
+    """Call `np.cumsum(x, axis=None, dtype=None, out=o)` into a new array of zeros."""
+    out = np.zeros(np.size(x), _cumsum_result_dtype(x))
+    return _returned_out(np.cumsum(x, axis=None, dtype=None, out=out), out)
+
+
+def _cumsum_typed_into_fresh(x):
+    """Call `x.cumsum(dtype=x.dtype, out=o)`: a `dtype` given, which the hook leaves to NumPy."""
+    out = np.zeros(np.size(x), _cumsum_result_dtype(x))
+    return _returned_out(x.cumsum(dtype=np.asarray(x).dtype, out=out), out)
+
+
+def _cumsum_in_place(x):
+    """Call `np.cumsum(x, out=x)`. `x` is compared afterwards as an argument."""
+    return _returned_out(np.cumsum(x, out=x), x)
+
+
+def _cumsum_method_in_place(x):
+    """Call `x.cumsum(out=x)`. `x` is compared afterwards as an argument."""
+    return _returned_out(x.cumsum(out=x), x)
+
+
+def _cumsum_into(x, out):
+    """Call `np.cumsum(x, out=out)`. Both are compared afterwards as arguments."""
+    return _returned_out(np.cumsum(x, out=out), out)
+
+
+def _cumsum_into_view(x):
+    """Call `np.cumsum(x, out=x.view())`: another array object over x's memory."""
+    out = x.view()
+    return _returned_out(np.cumsum(x, out=out), out)
+
+
+def _cumsum_into_flat(x):
+    """Call `np.cumsum(x, out=x.reshape(-1))` on a matrix: its own memory, in the one dimension NumPy requires."""
+    out = x.reshape(-1)
+    return _returned_out(np.cumsum(x, out=out), out)
+
+
+def _at_offset(a: np.ndarray, offset: int) -> np.ndarray:
+    """Return a copy of `a` whose data starts `offset` elements past a CUMSUM_STREAM_ALIGN boundary.
+
+    Args:
+        a: A one-dimensional array.
+        offset: Elements past the boundary, fewer than fit in it.
+
+    Returns:
+        A contiguous, writable copy at that position inside a larger buffer.
+    """
+    per_boundary = CUMSUM_STREAM_ALIGN // a.itemsize
+    buffer = np.zeros(len(a) + 2 * per_boundary, a.dtype)
+    first = (-buffer.ctypes.data % CUMSUM_STREAM_ALIGN) // a.itemsize
+    placed = buffer[first + offset:first + offset + len(a)]
+    placed[:] = a
+    return placed
+
+
+def _in_one_buffer(dtype: str, n: int, shift: int) -> tuple:
+    """Build x and an `out` of its type and length inside one buffer, `shift` elements apart.
+
+    Args:
+        dtype: Element type as a spec name.
+        n: Element count of each.
+        shift: Where `out` starts relative to x, in elements. Less than n in
+            size, the two overlap in part; n or -n puts them side by side.
+
+    Returns:
+        (x, out).
+    """
+    buffer = np.zeros(n + abs(shift), np_dtype(dtype))
+    x_start, out_start = (0, shift) if shift >= 0 else (-shift, 0)
+    x = buffer[x_start:x_start + n]
+    x[:] = values(dtype, n)
+    return x, buffer[out_start:out_start + n]
+
+
+def _bool_inside_out(n: int) -> tuple:
+    """Build a mask that is the first n bytes of its own np.intp `out`, which it overlaps in part.
+
+    Args:
+        n: Element count of both.
+
+    Returns:
+        (x, out).
+    """
+    out = np.zeros(n, np.intp)
+    x = out.view(np.bool_)[:n]
+    x[:] = values("bool", n)
+    return x, out
+
+
+def _with_out(make_x: Callable[[], object], make_out: Callable[[object], object]) -> tuple:
+    """Build x, then an `out` from it, as the two arguments of a case.
+
+    Args:
+        make_x: Builds x.
+        make_out: Builds `out` from x.
+
+    Returns:
+        (x, out).
+    """
+    x = make_x()
+    return x, make_out(x)
+
+
+# `out` arrays for an int64 x of ORDINARY_N elements, by label: each built
+# from x, with whether the int64 kernel takes the call. NumPy raises for
+# several of those it is left.
+_CUMSUM_I64_OUTS: tuple[tuple[str, Callable[[np.ndarray], object], bool], ...] = (
+    ("misaligned", lambda x: _misaligned(np.zeros(len(x), np.int64)), True),
+    ("float64", lambda x: np.zeros(len(x), np.float64), False),
+    ("int32", lambda x: np.zeros(len(x), np.int32), False),
+    ("uint64", lambda x: np.zeros(len(x), np.uint64), False),
+    ("one short", lambda x: np.zeros(len(x) - 1, np.int64), False),
+    ("one long", lambda x: np.zeros(len(x) + 1, np.int64), False),
+    ("column", lambda x: np.zeros((len(x), 1), np.int64), False),
+    ("zero_d", lambda x: np.zeros((), np.int64), False),
+    ("strided", lambda x: np.zeros(2 * len(x), np.int64)[::2], False),
+    ("reversed", lambda x: np.zeros(len(x), np.int64)[::-1], False),
+    ("readonly", lambda x: _readonly(np.zeros(len(x), np.int64)), False),
+    ("byteswapped", lambda x: np.zeros(len(x), np.dtype(np.int64).newbyteorder()), False),
+    ("subclass", lambda x: np.zeros(len(x), np.int64).view(_Subclass), False),
+    ("memmap", lambda x: _memmap(np.zeros(len(x), np.int64)), False),
+    ("list", lambda x: [0] * len(x), False),
+)
+# Element types of an `out` for a boolean x that the bool kernel leaves to
+# NumPy, by label: NumPy casts to some and raises for others.
+_CUMSUM_BOOL_OTHER_OUTS = (("int32", np.int32), ("bool", np.bool_), ("float64", np.float64))
+
+
+def _cumsum_stream_in_place(offset: int) -> tuple:
+    """Build the one argument of an in-place case at CUMSUM_STREAM_N elements, `offset` elements past a boundary."""
+    return (_at_offset(values("i64", CUMSUM_STREAM_N), offset),)
+
+
+def _cumsum_stream_into(offset: int) -> tuple:
+    """Build x of CUMSUM_STREAM_N elements and an `out` of zeros `offset` elements past a boundary."""
+    return values("i64", CUMSUM_STREAM_N), _at_offset(np.zeros(CUMSUM_STREAM_N, np.int64), offset)
+
+
+def _cumsum_out_cases() -> Iterator[Case]:
+    """Yield the exact cases of an `out` given to cumsum that the general sweep does not make.
+
+    The sweep in `cumsum_cases` gives a fresh `out` to every value class and
+    layout of x. These give int64 x itself as `out`, at every value class
+    and at the sizes where the kernels change path; `out` sharing x's memory
+    through another array, beside x in one buffer, or overlapping it in
+    part; and `out` arrays of the wrong type, length, shape or layout.
+    """
+    kernel = "cumsum_i64"
+    for _, _, label, maker in value_arrays("i64"):
+        yield Case("cumsum", f"np.cumsum(x, out=x) i64 {label}", partial(_made, maker), _cumsum_in_place, kernel)
+    for _, _, label, maker in value_arrays("i64", FEW_SIZES):
+        yield Case("cumsum", f"x.cumsum(out=x) i64 {label}", partial(_made, maker), _cumsum_method_in_place, kernel)
+    for n in CUMSUM_PATH_SIZES:
+        maker = partial(values, "i64", n)
+        yield Case("cumsum", f"np.cumsum(x, out=x) i64 n={n}", partial(_made, maker), _cumsum_in_place, kernel)
+        yield Case("cumsum", f"np.cumsum(x, out=o) i64 n={n}", partial(_made, maker), _cumsum_into_fresh, kernel)
+        yield Case("cumsum", f"np.cumsum(x, out=o) bool n={n}", partial(_made, partial(values, "bool", n)),
+                   _cumsum_into_fresh, "cumsum_bool")
+    # The stores past the caches on x86-64, from every position the kernel
+    # aligns its output from. On ARM64 the same calls run its second loop.
+    for offset in CUMSUM_STREAM_OFFSETS:
+        yield Case("cumsum", f"np.cumsum(x, out=x) i64 n={CUMSUM_STREAM_N} x {offset} elements past 32 bytes",
+                   partial(_cumsum_stream_in_place, offset), _cumsum_in_place, kernel)
+        yield Case("cumsum", f"np.cumsum(x, out=o) i64 n={CUMSUM_STREAM_N} o {offset} elements past 32 bytes",
+                   partial(_cumsum_stream_into, offset), _cumsum_into, kernel)
+    n = ORDINARY_N
+    x_maker = partial(values, "i64", n)
+    yield Case("cumsum", "np.cumsum(x, out=x.view()) i64", partial(_made, x_maker), _cumsum_into_view, kernel)
+    yield Case("cumsum", "np.cumsum(x, out=x.reshape(-1)) i64 layout=rows",
+               partial(_made, lambda: _rows(x_maker())), _cumsum_into_flat, kernel)
+    yield Case("cumsum", "x.cumsum(None, None, x) i64", partial(_made, x_maker),
+               lambda x: _returned_out(x.cumsum(None, None, x), x), kernel)
+    yield Case("cumsum", "np.cumsum(x, axis=None, dtype=None, out=x) i64", partial(_made, x_maker),
+               lambda x: _returned_out(np.cumsum(x, axis=None, dtype=None, out=x), x), kernel)
+    yield Case("cumsum", "np.cumsum(x, out=x) i64 layout=readonly", partial(_made, lambda: _readonly(x_maker())),
+               _cumsum_in_place, None)
+    yield Case("cumsum", "x.cumsum(0, out=x) i64", partial(_made, x_maker),
+               lambda x: _returned_out(x.cumsum(0, out=x), x), None)
+    for shift in (n, -n):
+        yield Case("cumsum", f"np.cumsum(x, out=o) i64 o {shift:+d} elements from x in one buffer",
+                   partial(_in_one_buffer, "i64", n, shift), _cumsum_into, kernel)
+    for shift in CUMSUM_OVERLAP_SHIFTS:
+        yield Case("cumsum", f"np.cumsum(x, out=o) i64 o {shift:+d} elements from x, overlapping",
+                   partial(_in_one_buffer, "i64", n, shift), _cumsum_into, None)
+    yield Case("cumsum", "np.cumsum(x, out=o) bool x the first bytes of o", partial(_bool_inside_out, n),
+               _cumsum_into, None)
+    for label, make_out, takes in _CUMSUM_I64_OUTS:
+        yield Case("cumsum", f"np.cumsum(x, out=o) i64 o={label}", partial(_with_out, x_maker, make_out),
+                   _cumsum_into, kernel if takes else None)
+    for label, out_type in _CUMSUM_BOOL_OTHER_OUTS:
+        yield Case("cumsum", f"np.cumsum(x, out=o) bool o={label}",
+                   partial(_with_out, partial(values, "bool", n), partial(_zeros_like_size, dtype=out_type)),
+                   _cumsum_into, None)
+    for byte in BAD_MASK_BYTES:
+        yield Case("cumsum", f"np.cumsum(x, out=o) bool n={n} mask bytes are {byte}",
+                   partial(_made, partial(_bad_mask, n, byte)), _cumsum_into_fresh, None)
+
+
+def _zeros_like_size(x, dtype) -> np.ndarray:
+    """Return zeros of element type `dtype`, as many as x has elements."""
+    return np.zeros(np.size(x), dtype)
+
+
+def _cumsum_inexact_out_cases() -> Iterator[Case]:
+    """Yield the float cases of an `out` given to cumsum that the general sweep does not make.
+
+    A fresh `out` is taken, and is in the sweep. x itself is NumPy's: a float
+    kernel's output is dropped for NumPy's when it raises a floating-point
+    exception, and in place it would have overwritten the input NumPy then
+    starts from. These are compared bit for bit, since NumPy computes them.
+    """
+    for dtype in ("f32", "f64"):
+        for n in FEW_SIZES:
+            maker = partial(values, dtype, n)
+            yield Case("cumsum", f"np.cumsum(x, out=x) {dtype} n={n}", partial(_made, maker), _cumsum_in_place, None)
+            yield Case("cumsum", f"x.cumsum(out=x) {dtype} n={n}", partial(_made, maker), _cumsum_method_in_place,
+                       None)
+        for cls in sorted(MAY_RAISE):
+            yield Case("cumsum", f"np.cumsum(x, out=x) {dtype} n={ORDINARY_N} x={cls}",
+                       partial(_made, partial(values, dtype, ORDINARY_N, cls)), _cumsum_in_place, None)
+        for shift in CUMSUM_OVERLAP_SHIFTS:
+            yield Case("cumsum", f"np.cumsum(x, out=o) {dtype} o {shift:+d} elements from x, overlapping",
+                       partial(_in_one_buffer, dtype, ORDINARY_N, shift), _cumsum_into, None)
+
+
 def cumsum_cases(inexact: bool) -> Iterator[Case]:
     """Yield the cases of `cumsum`.
 
@@ -2398,13 +2706,22 @@ def cumsum_cases(inexact: bool) -> Iterator[Case]:
         Spelling("np.cumsum(x, axis=0)", lambda x: np.cumsum(x, axis=0), NEVER),
         Spelling("x.cumsum(0)", lambda x: x.cumsum(0), NEVER),
         Spelling("x.cumsum(dtype=np.float64)", lambda x: x.cumsum(dtype=np.float64), NEVER),
-        Spelling("x.cumsum(out=o)", lambda x: x.cumsum(out=np.empty(np.size(x), np.asarray(x).dtype)), NEVER),
         Spelling("np.add.accumulate(x)", np.add.accumulate, NEVER),
+        Spelling("np.cumsum(x, out=o)", _cumsum_into_fresh, normalises=True),
+        Spelling("x.cumsum(out=o)", _cumsum_method_into_fresh, sweep_values=False),
+        Spelling("x.cumsum(None, None, o)", _cumsum_positional_into_fresh, sweep_values=False),
+        Spelling("np.cumsum(x, axis=None, dtype=None, out=o)", _cumsum_keywords_into_fresh, normalises=True,
+                 sweep_values=False),
+        Spelling("x.cumsum(dtype=x.dtype, out=o)", _cumsum_typed_into_fresh, NEVER),
+        # x itself is taken for int64 alone; `_cumsum_out_cases` says which.
+        Spelling("np.cumsum(x, out=x)", _cumsum_in_place, MAYBE),
+        Spelling("x.cumsum(out=x)", _cumsum_method_in_place, MAYBE),
     )
     if inexact:
         for case in unary_cases("cumsum", {"f32": "cumsum_f32", "f64": "cumsum_f64"}, (), spellings,
                                 empty_takes=False, tolerance=True):
             yield _with_rows_expectation(case)
+        yield from _cumsum_inexact_out_cases()
     else:
         for case in unary_cases("cumsum", {"i64": "cumsum_i64", "bool": "cumsum_bool"}, ("f32", "f64", "i32", "u8"),
                                 spellings, empty_takes=False):
@@ -2415,6 +2732,7 @@ def cumsum_cases(inexact: bool) -> Iterator[Case]:
         for n, byte, spelling in itertools.product(LAYOUT_SIZES, BAD_MASK_BYTES, spellings[:2]):
             yield Case("cumsum", f"{spelling.text} bool n={n} mask bytes are {byte}",
                        partial(_made, partial(_bad_mask, n, byte)), spelling.call, None)
+        yield from _cumsum_out_cases()
 
 
 def astype_cases() -> Iterator[Case]:

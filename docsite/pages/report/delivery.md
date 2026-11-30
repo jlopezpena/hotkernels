@@ -113,7 +113,7 @@ A call passed on by one hook can meet another below it, and the deeper hook make
 | `m.any(axis=1)`, `m.any(axis=0)`; `np.any(m, axis=...)` | Method; function | `any_rows_bool`, `any_cols_bool` |
 | `np.sum(x)`; `x.sum()` | Function; method | The `sum` kernels |
 | `np.count_nonzero`, `np.bincount`, `np.histogram`, `np.isin`, `np.interp`, `np.unique` | Function | Each its own kernels |
-| `np.cumsum(x)`, `x.cumsum()` | Method | The `cumsum` kernels |
+| `np.cumsum(x)`, `x.cumsum()`, and with `out=` an array clear of `x` or, on int64, `x` itself | Method | The `cumsum` kernels |
 | `x.astype(np.float32)` | Method | `cast_u8_f32` |
 | `np.searchsorted(a, v)`, `a.searchsorted(v)`, `np.digitize(x, bins)` | Method | The `searchsorted` kernels, one per side |
 | `np.argsort(x, kind="stable")`, `x.argsort(kind="stable")` | Method | The `argsort` kernels |
@@ -223,6 +223,7 @@ That mask check is one of several places where binding the kernels to real calls
 |---|---|---|
 | A mask byte other than 0 or 1 | Write outside the buffer | Scans the mask; sends the call to NumPy |
 | `np.clip(x, 0, 1, out=x)`: output is the input | Wrong on some data: a `-0.0` or a signalling NaN is changed before it is read again | Copies 4 KB of the array at a time to a buffer of its own and has the kernel clip the copy back into place |
+| `np.cumsum(x, out=o)` where `o` is `x`, or overlaps it in part | Float: wrong on some data, a stretch of `x` is summed again after its outputs were stored over it; and an output dropped for a floating-point flag could not be computed again from `x`. int64: right when `o` is exactly `x`, since each element is loaded before the store that overwrites it | Takes `o` that is clear of `x`, and for int64 `x` itself; sends float `out=x` and every partial overlap to NumPy |
 | Another thread writes the array during `argmax` | Reads it twice; may read past the end | Holds the interpreter lock while the kernel runs |
 | A histogram range whose bin edges are not strictly increasing | Returns counts where NumPy raises an error | Builds the edges first, as NumPy does; sends the call to NumPy if they are not increasing |
 | `clip` bounds that are arrays, reversed, or NaN | Matches only NumPy's scalar, ordered case | Takes the kernel for ordered scalar bounds only |
@@ -291,7 +292,7 @@ The judge proves a kernel right as a native function. It says nothing about the 
 | Spellings | Positional, keyword, `out=`, `axis=`, method and function forms |
 | Values | The judge's value classes: NaN, infinities, signed zeros, ties |
 
-That is **403,023 calls over the 24 hooked NumPy operations and bottleneck's four functions** (on each architecture; 96,734 over 15 when the first kernels were bound), and all agree. A quarter of them, 100,657, are elementwise ufunc calls for the ufunc call hook.
+That is **408,897 calls over the 24 hooked NumPy operations and bottleneck's four functions** (on each architecture; 96,734 over 15 when the first kernels were bound), and all agree. A quarter of them, 100,657, are elementwise ufunc calls for the ufunc call hook.
 
 **Each case also states whether a kernel should have run**, and the counters are checked against it. Without that, a check that quietly stopped matching would pass every comparison, since NumPy's fallback is always right, while delivering nothing.
 
