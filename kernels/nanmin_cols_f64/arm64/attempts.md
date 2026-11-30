@@ -57,3 +57,10 @@ The naive C carries 32 columns at once, a row at a time, which keeps bottleneck'
 - **check:** pass
 - **compare:** significantly faster, 1.010x [1.007 – 1.012], load average 3 to 13. C-ordered 64 columns 1.09x to 1.12x from 16,384 to 262,144 elements; the rest unchanged.
 - **Kept:** yes
+
+## 8. Rows per tile computed only on the way to the fast pass
+
+- **Idea:** the second `udiv` (rows per tile) and its `mul` and `csel` sat on every call; the exact pass alone, under 256 elements, does not need them.
+- **check:** pass
+- **compare:** significantly faster, 1.003x [1.002 – 1.004] at a load average of 2.5 to 11, and 1.002x [1.002 – 1.003] repeated at 3.9 to 10: 1.02x to 1.03x at 64 elements (one row), the rest unchanged.
+- **Kept:** yes

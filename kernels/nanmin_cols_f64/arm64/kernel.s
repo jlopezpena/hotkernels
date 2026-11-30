@@ -256,16 +256,6 @@ _nanmin_cols_f64:
     udiv    x5, x5, x4
     add     x5, x5, #1              // x5 = rows
     lsl     x6, x4, #3              // x6 = bytes from one row to the next
-    mul     x16, x5, x6             // bytes the matrix spans, about
-    mov     x17, #BIG_MATRIX_BYTES
-    mov     x7, #TILE_BYTES
-    mov     x15, #SMALL_TILE_BYTES
-    cmp     x16, x17
-    csel    x7, x15, x7, hi
-    udiv    x7, x7, x6
-    mov     x16, #MIN_TILE_ROWS
-    cmp     x7, x16
-    csel    x7, x7, x16, hs         // x7 = rows per tile
     mov     x9, #0x7ff0000000000000 // +inf
     mov     x2, #0                  // x2 = 1 when IOC has to be set again on return
     mul     x16, x5, x3
@@ -277,6 +267,16 @@ _nanmin_cols_f64:
     mrs     x16, fpsr
     tbnz    w16, #IOC_BIT, Lstale
 Lclean:
+    mul     x16, x5, x6             // bytes the matrix spans, about
+    mov     x17, #BIG_MATRIX_BYTES
+    mov     x7, #TILE_BYTES
+    mov     x15, #SMALL_TILE_BYTES
+    cmp     x16, x17
+    csel    x7, x15, x7, hi
+    udiv    x7, x7, x6
+    mov     x16, #MIN_TILE_ROWS
+    cmp     x7, x16
+    csel    x7, x7, x16, hs         // x7 = rows per tile
     mov     x4, #FAST
     mov     x8, #0
     mov     x11, x0
