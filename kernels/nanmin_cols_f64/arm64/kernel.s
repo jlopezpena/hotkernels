@@ -77,13 +77,15 @@
 .set FPCR_NOT_ROUNDING, 0xff3fffff
 // The passes, in x4.
 .set FAST, 0
-.set EXACT_REDO, 1
-.set EXACT_ALL, 2
+.set FAST_NT, 1                     // the fast pass loading with ldnp
+.set EXACT_REDO, 2
+.set EXACT_ALL, 3
 
-// Fast pass: four vectors at x13 + \off into accumulators v\a to v\d.
-.macro FAST4 off, a, b, c, d
-    ldp     q0, q1, [x13, #\off]
-    ldp     q2, q3, [x13, #(\off + 32)]
+// Fast pass: four vectors at x13 + \off into accumulators v\a to v\d,
+// loaded with \ld (ldp, or ldnp for a matrix larger than the caches).
+.macro FAST4 off, a, b, c, d, ld
+    \ld     q0, q1, [x13, #\off]
+    \ld     q2, q3, [x13, #(\off + 32)]
     fminnm  v\a\().2d, v\a\().2d, v0.2d
     fminnm  v\b\().2d, v\b\().2d, v1.2d
     fminnm  v\c\().2d, v\c\().2d, v2.2d
@@ -111,7 +113,7 @@
 // exact pass first looks for a result it must redo in the block's columns,
 // and skips the block if there is none. Both store to out and go back to
 // choose the next block.
-.macro BLOCK v, e
+.macro BLOCK v, e, ld=ldp
     add     x16, x1, x15, lsl #3
 .if \e
     cmp     x4, #EXACT_ALL
@@ -192,14 +194,14 @@
     fminnm  v16.2d, v16.2d, v0.2d
     fminnm  v17.2d, v17.2d, v1.2d
 .else
-    FAST4   0, 16, 17, 18, 19
+    FAST4   0, 16, 17, 18, 19, \ld
 .endif
 .if \v >= 8
-    FAST4   64, 20, 21, 22, 23
+    FAST4   64, 20, 21, 22, 23, \ld
 .endif
 .if \v >= 16
-    FAST4   128, 24, 25, 26, 27
-    FAST4   192, 28, 29, 30, 31
+    FAST4   128, 24, 25, 26, 27, \ld
+    FAST4   192, 28, 29, 30, 31, \ld
 .endif
 .else
 .if \v == 1
@@ -275,11 +277,11 @@ Lclean:
     mov     x15, #SMALL_TILE_BYTES
     cmp     x16, x17
     csel    x7, x15, x7, hi
+    cset    x4, hi                  // FAST, or FAST_NT for a large matrix
     udiv    x7, x7, x6
     mov     x16, #MIN_TILE_ROWS
     cmp     x7, x16
     csel    x7, x7, x16, hs         // x7 = rows per tile
-    mov     x4, #FAST
     mov     x8, #0
     mov     x11, x0
 
@@ -321,7 +323,13 @@ Lwhole32:
     add     x12, x12, #32
     mov     x17, #32
 Ldispatch:
-    cbnz    x4, Ldispatch_exact
+    cmp     x4, #FAST_NT
+    b.hi    Ldispatch_exact
+    b.ne    Ldispatch_fast
+    cmp     x17, #16
+    b.eq    Lfastnt8
+    b.hi    Lfastnt16
+Ldispatch_fast:
     cmp     x17, #16
     b.eq    Lfast8
     b.hi    Lfast16
@@ -338,7 +346,8 @@ Ldispatch_exact:
     b.hi    Lexact4
     b       Lexact1
 Lblocks_done:
-    cbnz    x4, Linf
+    cmp     x4, #EXACT_REDO
+    b.hs    Linf
     b       Lnext_tile
 
 Lfast16:
@@ -351,6 +360,10 @@ Lfast2:
     BLOCK   2, 0
 Lfast1:
     BLOCK   1, 0
+Lfastnt16:
+    BLOCK   16, 0, ldnp
+Lfastnt8:
+    BLOCK   8, 0, ldnp
 Lexact16:
     BLOCK   16, 1
 Lexact8:

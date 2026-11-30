@@ -85,3 +85,10 @@ The naive C carries 32 columns at once, a row at a time, which keeps bottleneck'
 - **check:** pass; the fuzz of attempt 4 with another seed: no difference.
 - **compare:** significantly faster, 1.069x [1.067 – 1.071], load average 28 to 39 (another job running): one row 2.61x for 37 columns (15.5 ns to 5.9 ns) and 1.92x for 64; 0.98x to 0.99x at 256 and 1,024 elements in two of the tables.
 - **Kept:** yes
+
+## 12. `ldnp` for the blocks of 32 and 16 columns of a matrix larger than the caches
+
+- **Idea:** with `ldnp` in place of `ldp` everywhere (tried first, against attempt 11) the sizes from 4,194,304 elements were 1.04x to 1.07x faster but 262,144 was 0.81x to 0.89x: significantly slower overall, 0.994x [0.990 – 0.997], load average 10 to 28. So only for a matrix of more than 16 MB, the one that already takes short tiles: a copy of the two wide fast blocks with `ldnp`.
+- **check:** pass; a check of my own against bottleneck on matrices of 37, 64, 100, 5,000 and 3 columns larger than 16 MB, with NaN, zeros of both signs and a signalling NaN: no difference.
+- **compare:** significantly faster, 1.009x [1.006 – 1.012], load average 22 to 25: 1.05x to 1.08x from 4,194,304 elements in the C-ordered tables, the rest unchanged.
+- **Kept:** yes
