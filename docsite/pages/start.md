@@ -10,7 +10,7 @@ There is very little to do. Install the package, call `install()` once, and NumP
 
 Wheels are published for CPython 3.11 to 3.14. With another Python the package is built from source when it is installed, which takes a few seconds and needs the Xcode command line tools (`xcode-select --install`) on a Mac, or a C compiler and GNU binutils on Linux.
 
-The figures on this site were measured on an Apple M1 Pro. On x86-64 the same calls are served by a second set of kernels, written separately, and NumPy is faster to begin with for some of them, so the gains are not the same.
+Each figure on this site names the machine it was measured on: an Apple M1 Pro for ARM64, unless it says otherwise, and an Intel Core i5-14600KF for x86-64. On x86-64 the same calls are served by kernels written separately for it, and NumPy is faster to begin with for some of them, so the gains are not the same.
 
 On any other machine the package still installs, with no compiler, and `install()` does nothing, so code that calls it stays portable.
 
@@ -199,3 +199,49 @@ uv run delivery numpy-tests   # NumPy's own test suite, both ways; a minute or t
 ```
 
 `delivery demo` is the quickest way to see the effect: an ordinary NumPy program on two million elements that runs in 45 ms on plain NumPy and 8.4 ms with the one line added, with the same results bit for bit.
+
+## Whole expressions, fused (prototype)
+
+`install()` makes each NumPy call faster on its own: `a * b + c` is still two calls and two passes over memory. The repository also holds a prototype that computes such an expression whole. A lazy stand-in for `numpy` writes the program down as a graph, and fusion computes each float64 expression in it in one pass, block by block, with NumPy's results bit for bit. `install()` is in effect with it, so a call fusion cannot take still reaches the package's kernels, and the rest goes to NumPy. It is not part of `pip install hotkernels`, and the package does not import it.
+
+What it gives whole programs at their large size, fused with `install()` in effect, against plain NumPy, with `install()` alone beside it:
+
+| Program | M1 Pro: fused | M1 Pro: `install()` alone | i5-14600KF: fused | i5-14600KF: `install()` alone |
+|---|---|---|---|---|
+| Cavity flow, a stencil solver from NPBench | 2.80x | 1.00x | 3.09x | 1.00x |
+| Horizontal diffusion, NPBench | 2.34x | 1.05x | 2.31x | 1.06x |
+| Veros, equation of state | 1.68x | 0.97x | 1.69x | 1.00x |
+| Particle filter | 1.43x | 1.12x | 1.18x | 1.09x |
+| scikit-learn metrics | 3.50x | 3.56x | 3.19x | 3.24x |
+| Character RNN, small arrays | 0.98x | 1.12x | 0.97x | 1.15x |
+
+- **It gains on expressions on large float64 arrays:** element-by-element arithmetic, maxima and minima, square roots, `np.where(a <= s, b, c)`, and sums along short rows. A comparison whose mask the program keeps, matrix products, `np.exp` and the other functions of a mathematics library, float32 and complex go to the package's kernels where one takes them, and to NumPy otherwise.
+- **Where a program's gain is single calls, it is `install()`'s,** and the fused run keeps it, as for the scikit-learn metrics.
+- **On small arrays the graph costs more than it saves.** A program of many calls on small arrays, such as the character RNN, runs slower than with `install()` alone, and can fall behind plain NumPy.
+- **On ARM64 all eighty-one fused kernels are NEON assembly.** On x86-64 three are AVX2 and the rest are built from their C references, which clang vectorises as well.
+
+To try it, from a clone of the repository, on macOS or Linux x86-64, with clang:
+
+```bash
+uv sync
+uv run python -m prototypes.lazy.build_core     # the layer's C core: optional, the figures above were taken with it
+uv run python -m prototypes.lazy.build_fused    # build the fused kernels
+```
+
+Then, in `uv run python` from the repository's root:
+
+```python
+import numpy
+from prototypes.lazy import fuse, get_lazy
+
+fuse.enable()                   # also runs hotkernels.install(); False, and nothing changes, if the kernels are not built
+np = get_lazy()                 # stands where `import numpy as np` stood; patches nothing
+weights = np.asarray(numpy.random.standard_normal(1_000_000))
+gradient = np.asarray(numpy.random.standard_normal(1_000_000))
+w = weights - 0.1 * gradient    # written down, not computed
+w.gather()                      # an ndarray with NumPy's bits: one kernel call, one pass
+fuse.STATS                      # what was planned, which kernels ran, what was left to NumPy
+fuse.disable()                  # also takes hotkernels out again, if enable() put it in
+```
+
+The timing tools and the tests are in the prototype's [README](https://github.com/sofeikov/hotkernels/blob/main/prototypes/lazy/README.md). How the layer works is in [a lazy layer]([[ root ]]report/lazy/), how fusion works in [fusion]([[ root ]]report/fusion/), and every program it was measured on in [what fusion gained]([[ root ]]report/fusion-results/).
