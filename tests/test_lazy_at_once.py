@@ -325,6 +325,33 @@ def test_a_write_is_deferred_while_something_is_pending(at_once: None):
     assert x.gather()[0] == 5.0
 
 
+@pytest.mark.parametrize("name", ["x.sum(0, None, y)", "x.T.dot(v, y)", "np.sum(x, 0, None, y)", "np.clip(x[0], 1, 2, y)"])
+def test_a_small_call_that_names_its_output_by_position_is_a_write(at_once: None, name: str):
+    """A small call with its output by position is not made on the values: a pending reader keeps the old contents."""
+    writes_into = {
+        "x.sum(0, None, y)": lambda np, x, y: x.sum(0, None, y),
+        "x.T.dot(v, y)": lambda np, x, y: x.T.dot(np.ones(2), y),
+        "np.sum(x, 0, None, y)": lambda np, x, y: np.sum(x, 0, None, y),
+        "np.clip(x[0], 1, 2, y)": lambda np, x, y: np.clip(x[0], 1, 2, y),
+    }[name]
+    array.at_once_below(100)
+
+    def program(np: Any) -> tuple:
+        """Read the output in a large pending expression, write into it, and write through what the call returned."""
+        large = np.asarray(numpy.arange(400.0).reshape(200, 2)) * 1.0
+        x = np.arange(6.0).reshape(2, 3) + 0
+        y = np.zeros(3)
+        reader = large[:, :1] + y[:1]  # Large: it waits while the small write is made.
+        returned = writes_into(np, x, y)
+        returned += 1.0
+        return reader, y, returned is y
+
+    expected = program(numpy)
+    got = program(lazy)
+    assert got[2] == expected[2]
+    assert same(expected[0], got[0].gather()) and same(expected[1], got[1].gather())
+
+
 def test_an_array_made_of_no_array_is_the_layers_own(at_once: None):
     """`np.zeros(n)` through the stand-in is a lazy array that a write into can be deferred for."""
     made = lazy.zeros((3, 4))
