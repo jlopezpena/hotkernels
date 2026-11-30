@@ -1,6 +1,7 @@
-{# The report of `delivery gradient-step`: the four measurements of the study in docs/gradient-step-findings.md. #}
+{# The report of `delivery gradient-step`: the five measurements of the study in docs/gradient-step-findings.md. A measurement not made is None and is left out. #}
 Gradient-step study on {{ meta.cpu }}, NumPy {{ meta.numpy }}, load average {{ "%.1f" | format(meta.load_average) }} at the start.
 {{ threads_variable }}: {{ threads }}.
+{% if ways is not none %}
 
 1. The update of mlp_train's {{ measured }} inside the training loop, {{ rounds }} trainings per way.
 
@@ -14,6 +15,8 @@ The statement as written, in parts (median per step, page faults per step):
   multiply into it        {{ split.multiply | time | rjust(10) }}  {{ "%.2f" | format(split.faults[1]) }}
   w -= it                 {{ split.subtract | time | rjust(10) }}  {{ "%.2f" | format(split.faults[2]) }}
   free it                 {{ split.free | time | rjust(10) }}  {{ "%.2f" | format(split.faults[3]) }}
+{% endif %}
+{% if readers is not none %}
 
 2. w -= b alone, after one thing was done to w (median of {{ repeats }}).
 
@@ -24,6 +27,8 @@ The statement as written, in parts (median per step, page faults per step):
 
 "Loop" is the study's NEON loop, "Prefetch" the same with each line of w
 prefetched for a store {{ prefetch_ahead }} bytes ahead.
+{% endif %}
+{% if allocators is not none %}
 
 3. Each application on NumPy's allocator and on a caching one ({{ rounds }} runs each, best).
 
@@ -32,6 +37,8 @@ prefetched for a store {{ prefetch_ahead }} bytes ahead.
 {{ row.name | ljust(16) }}{{ row.plain | time | rjust(10) }}{{ "%d" | format(row.plain_faults) | rjust(8) }}{{ row.cached | time | rjust(10) }}{{ "%d" | format(row.cached_faults) | rjust(8) }}  {{ "yes" if row.identical else "NO" }}
 {% endfor %}
 The cache served {{ cache_counts[0] | thousands }} requests and passed {{ cache_counts[1] | thousands }} on.
+{% endif %}
+{% if accumulations is not none %}
 
 4. min_char_rnn's accumulations alone, at its sizes.
 
@@ -39,3 +46,15 @@ The cache served {{ cache_counts[0] | thousands }} requests and passed {{ cache_
 {% for row in accumulations %}
 {{ row.statement | ljust(36) }}{{ row.written | time | rjust(10) }}{{ row.fused | time | rjust(10) }}{{ row.per_run | thousands | rjust(10) }}{{ ((row.written - row.fused) * row.per_run) | time | rjust(15) }}
 {% endfor %}
+{% endif %}
+{% if in_place is not none %}
+
+5. In-place statements alone, plain NumPy and hotkernels installed (median of {{ in_place_repeats }} each).
+
+{{ "Statement" | ljust(28) }}{{ "Type" | ljust(9) }}{{ "Shape" | ljust(13) }}{{ "Batch" | rjust(6) }}  {{ "Before each call" | ljust(18) }}{{ "NumPy" | rjust(10) }}{{ "Installed" | rjust(11) }}{{ "Faster by" | rjust(11) }}
+{% for row in in_place %}
+{{ row.statement.text | ljust(28) }}{{ row.statement.dtype.__name__ | ljust(9) }}{{ (row.statement.shape[0] ~ " x " ~ row.statement.shape[1]) | ljust(13) }}{{ row.statement.batch | string | rjust(6) }}  {{ row.reader | ljust(18) }}{{ row.numpy | time | rjust(10) }}{{ row.installed | time | rjust(11) }}{{ ("%.2fx" | format(row.numpy / row.installed)) | rjust(11) }}
+{% endfor %}
+
+"Batch" is the rows of x in x @ w.
+{% endif %}

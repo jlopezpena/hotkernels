@@ -511,30 +511,49 @@ if __name__ == "__main__":
     app()
 
 
+# The measurements of `delivery gradient-step`, in the order it makes them.
+GRADIENT_STEP_PARTS = ("in_loop", "after_reader", "allocator", "accumulations", "after_product")
+
+
 @app.command("gradient-step")
 def gradient_step(
     rounds: int = typer.Option(G.ROUNDS, help="Trainings and runs per way of writing the update."),
+    only: Optional[str] = typer.Option(None, help=f"Make one measurement: one of {', '.join(GRADIENT_STEP_PARTS)}."),
 ) -> None:
     """Measure where the time of the gradient step `w -= lr * g` goes, and what fusing it would save.
 
     The study of docs/gradient-step-findings.md: mlp_train and min_char_rnn,
-    with loops and a caching allocator of its own. macOS on ARM64 only, and
-    only meaningful on an idle machine.
+    with loops and a caching allocator of its own, and the in-place
+    statements the binding's loops take after a threaded product. macOS on
+    ARM64 only, and only meaningful on an idle machine.
 
     Args:
         rounds: Trainings and application runs per way, alternating.
+        only: The one measurement to make, or None for all of them.
     """
+    if only is not None and only not in GRADIENT_STEP_PARTS:
+        raise typer.BadParameter(f"not one of {', '.join(GRADIENT_STEP_PARTS)}", param_hint="--only")
+    parts = GRADIENT_STEP_PARTS if only is None else (only,)
     meta = T.describe_machine()
-    log.info("timing the update inside mlp_train")
-    ways, split = G.in_loop(rounds)
-    log.info("timing w -= b after each reader")
-    readers = G.after_reader()
-    log.info("running both applications on two allocators")
-    allocators, cache_counts = G.allocator(rounds)
-    log.info("timing min_char_rnn's accumulations")
-    accumulations = G.accumulations()
+    ways, split, readers, allocators, cache_counts, accumulations, in_place = None, None, None, None, None, None, None
+    if "in_loop" in parts:
+        log.info("timing the update inside mlp_train")
+        ways, split = G.in_loop(rounds)
+    if "after_reader" in parts:
+        log.info("timing w -= b after each reader")
+        readers = G.after_reader()
+    if "allocator" in parts:
+        log.info("running both applications on two allocators")
+        allocators, cache_counts = G.allocator(rounds)
+    if "accumulations" in parts:
+        log.info("timing min_char_rnn's accumulations")
+        accumulations = G.accumulations()
+    if "after_product" in parts:
+        log.info("timing in-place statements after a threaded product, plain and installed")
+        in_place = G.after_product()
     log.info("%s", render("gradient_step.txt.j2", meta=meta, threads_variable=G.THREADS_VARIABLE,
                             threads=G.threads_setting(), measured=G.MEASURED, rounds=rounds, ways=ways,
                             split=split, repeats=G.REPEATS, readers=readers, prefetch_ahead=G.PREFETCH_AHEAD,
                             allocators=allocators, cache_counts=cache_counts,
-                            accumulations=accumulations).rstrip("\n"))
+                            accumulations=accumulations, in_place=in_place,
+                            in_place_repeats=G.AFTER_PRODUCT_REPEATS * G.AFTER_PRODUCT_BLOCKS).rstrip("\n"))
