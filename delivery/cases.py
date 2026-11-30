@@ -4042,11 +4042,18 @@ def interp_cases() -> Iterator[Case]:
 # Element types np.where(c, a, b) is taken for when `a` and `b` are both
 # arrays of it, with the kernel that takes it: int64 elements are moved by the
 # float64 kernel as bit patterns.
-_WHERE_KERNELS = {"f64": "where_f64", "i64": "where_f64"}
+_WHERE_KERNELS = {"f64": "where_f64", "i64": "where_f64", "f32": "where_f32"}
 # Element types of two arrays that np.where leaves to NumPy.
-_WHERE_NEIGHBOURS = ("f32", "u64", "i32", "u8", "bool")
+_WHERE_NEIGHBOURS = ("u64", "i32", "u8", "bool")
 # Argument name of the condition, which gives it random data of its own.
 _CONDITION = "mask"
+# The bits of a negative quiet float64 NaN whose payload reaches the top of
+# its fraction, so that a float32 made from it keeps some of the payload.
+_HIGH_PAYLOAD_NAN_BITS = 0xFFFC000020000000
+# The smallest magnitude of a Python float that NumPy's cast to float32 takes
+# to an infinity, with a warning: the largest float32 plus half the gap above
+# it, which rounds away from the largest float32 because its last bit is odd.
+_FLOAT32_OVERFLOW = 3.4028235677973366e38
 
 
 def _signalling_nan() -> np.float64:
@@ -4055,28 +4062,116 @@ def _signalling_nan() -> np.float64:
     return np.array([signalling], unsigned).view(np.float64)[0]
 
 
-# Scalars given as `a` or `b` beside a float64 array: (text, maker, taken).
-# Taken are those that leave NumPy's result float64 and that it stores
-# exactly: a Python float, a Python int a double holds exactly, an
-# np.float64. The rest change the result's type or value, or raise.
-_WHERE_SCALARS: tuple[tuple[str, Callable[[], object], bool], ...] = (
-    ("1.5", lambda: 1.5, True),
-    ("nan", lambda: float("nan"), True),
-    ("-0.0", lambda: -0.0, True),
-    ("-inf", lambda: float("-inf"), True),
-    ("0", lambda: 0, True),
-    ("-2**53", lambda: -(2**53), True),
-    ("np.float64(-0.0)", lambda: np.float64(-0.0), True),
-    ("np.float64(signalling NaN)", _signalling_nan, True),
-    ("2**53 + 1", lambda: 2**53 + 1, False),
-    ("10**400", lambda: 10**400, False),
-    ("True", lambda: True, False),
-    ("np.float32(1.5)", lambda: np.float32(1.5), False),
-    ("np.int64(3)", lambda: np.int64(3), False),
-    ("1j", lambda: 1j, False),
-    ("np.array(1.5)", lambda: np.array(1.5), False),
-    ("None", lambda: None, False),
-)
+def _signalling_nan_f32() -> np.float32:
+    """Return an np.float32 holding a signalling NaN with a payload, which the result must keep bit for bit."""
+    unsigned, signalling, _ = _UNUSUAL_NANS[4]
+    return np.array([signalling], unsigned).view(np.float32)[0]
+
+
+def _python_float_of_bits(bits: int) -> float:
+    """Return the Python float whose IEEE 754 double has the given bits.
+
+    Args:
+        bits: The 64 bits, as an unsigned integer.
+
+    Returns:
+        The Python float, which keeps a NaN's sign and payload.
+    """
+    return np.array([bits], np.uint64).view(np.float64)[0].item()
+
+
+def _largest_below_float32_overflow() -> float:
+    """Return the largest Python float that NumPy's cast to float32 rounds to the largest float32, not an infinity."""
+    return math.nextafter(_FLOAT32_OVERFLOW, 0.0)
+
+
+# Scalars given as `a` or `b` beside an array of each type that is taken:
+# (text, maker, taken). Taken are those that leave NumPy's result of the
+# array's type, under NEP 50, and whose value NumPy stores without a warning
+# or an error. The rest change the result's type, or NumPy warns or raises,
+# or converts them by rules of its own.
+_WHERE_SCALARS: dict[str, tuple[tuple[str, Callable[[], object], bool], ...]] = {
+    # Beside float64: a Python float, a Python int a double holds exactly, an
+    # np.float64.
+    "f64": (
+        ("1.5", lambda: 1.5, True),
+        ("nan", lambda: float("nan"), True),
+        ("-0.0", lambda: -0.0, True),
+        ("-inf", lambda: float("-inf"), True),
+        ("0", lambda: 0, True),
+        ("-2**53", lambda: -(2**53), True),
+        ("np.float64(-0.0)", lambda: np.float64(-0.0), True),
+        ("np.float64(signalling NaN)", _signalling_nan, True),
+        ("2**53 + 1", lambda: 2**53 + 1, False),
+        ("10**400", lambda: 10**400, False),
+        ("True", lambda: True, False),
+        ("np.float32(1.5)", lambda: np.float32(1.5), False),
+        ("np.int64(3)", lambda: np.int64(3), False),
+        ("1j", lambda: 1j, False),
+        ("np.array(1.5)", lambda: np.array(1.5), False),
+        ("None", lambda: None, False),
+    ),
+    # Beside int64: a Python int that fits int64, an np.int64. A Python int
+    # outside int64 makes NumPy raise OverflowError; a bool keeps the result
+    # int64 but is NumPy's to convert; a float, an np.uint64 or an np.float32
+    # makes the result float64; an np.int32 is NumPy's to convert.
+    "i64": (
+        ("0", lambda: 0, True),
+        ("-1", lambda: -1, True),
+        ("2**63 - 1", lambda: 2**63 - 1, True),
+        ("-2**63", lambda: -(2**63), True),
+        ("np.int64(-5)", lambda: np.int64(-5), True),
+        ("2**63", lambda: 2**63, False),
+        ("-2**63 - 1", lambda: -(2**63) - 1, False),
+        ("10**400", lambda: 10**400, False),
+        ("True", lambda: True, False),
+        ("1.5", lambda: 1.5, False),
+        ("nan", lambda: float("nan"), False),
+        ("np.int32(3)", lambda: np.int32(3), False),
+        ("np.uint64(3)", lambda: np.uint64(3), False),
+        ("np.float32(1.5)", lambda: np.float32(1.5), False),
+        ("np.array(3)", lambda: np.array(3), False),
+        ("None", lambda: None, False),
+    ),
+    # Beside float32: a Python float that NumPy's cast rounds to a normal
+    # float32, a zero, an infinity or a quiet NaN; a Python int of at most
+    # 2**24 in magnitude; an np.float32. A float that overflows makes NumPy
+    # warn; one below the smallest normal float32 is NumPy's (the binding
+    # would leave the underflow flag raised); an int above 2**24 is rounded by
+    # NumPy's rules; a signalling NaN raises the invalid flag in the cast; an
+    # np.float64 or a NumPy integer makes the result float64; a bool and an
+    # np.float16 are NumPy's to convert.
+    "f32": (
+        ("1.5", lambda: 1.5, True),
+        ("0.1", lambda: 0.1, True),
+        ("-1e-30", lambda: -1e-30, True),
+        ("nan", lambda: float("nan"), True),
+        ("negative NaN with a payload", partial(_python_float_of_bits, _HIGH_PAYLOAD_NAN_BITS), True),
+        ("-0.0", lambda: -0.0, True),
+        ("-inf", lambda: float("-inf"), True),
+        ("largest below the float32 overflow", _largest_below_float32_overflow, True),
+        ("0", lambda: 0, True),
+        ("-2**24", lambda: -(2**24), True),
+        ("np.float32(-0.0)", lambda: np.float32(-0.0), True),
+        ("np.float32(signalling NaN)", _signalling_nan_f32, True),
+        ("float32 overflow", lambda: _FLOAT32_OVERFLOW, False),
+        ("-1e300", lambda: -1e300, False),
+        ("1e-40", lambda: 1e-40, False),
+        ("1e-46", lambda: 1e-46, False),
+        ("signalling NaN", partial(_python_float_of_bits, int(_UNUSUAL_NANS[8][1])), False),
+        ("2**24 + 1", lambda: 2**24 + 1, False),
+        ("10**40", lambda: 10**40, False),
+        ("True", lambda: True, False),
+        ("np.float64(1.5)", lambda: np.float64(1.5), False),
+        ("np.float16(1.5)", lambda: np.float16(1.5), False),
+        ("np.int32(3)", lambda: np.int32(3), False),
+        ("np.array(1.5, np.float32)", lambda: np.array(1.5, np.float32), False),
+        ("None", lambda: None, False),
+    ),
+}
+# One scalar per element type for the cases of other shapes and of bad
+# conditions: (text, value).
+_WHERE_SHAPE_SCALARS = {"f64": ("nan", float("nan")), "i64": ("-1", -1), "f32": ("0.5", 0.5)}
 
 
 def _where(c, a, b):
@@ -4094,9 +4189,17 @@ def _given(value: object) -> object:
     return value
 
 
-def _unusual_nans_reversed(n: int) -> np.ndarray:
-    """Return the float64 array of `unusual_nans`, back to front, so that its NaNs fall elsewhere."""
-    return unusual_nans("f64", n)[::-1].copy()
+def _unusual_nans_reversed(dtype: str, n: int) -> np.ndarray:
+    """Return the array of `unusual_nans`, back to front, so that its NaNs fall elsewhere.
+
+    Args:
+        dtype: "f32" or "f64".
+        n: Element count.
+
+    Returns:
+        A contiguous array of n elements.
+    """
+    return unusual_nans(dtype, n)[::-1].copy()
 
 
 def _where_value_cases() -> Iterator[Case]:
@@ -4118,19 +4221,18 @@ def _where_value_cases() -> Iterator[Case]:
             for mask_label, mask_maker in _mask_makers(n):
                 yield Case("where", f"np.where(c, a, b) {dtype} n={n} c={mask_label.split('=', 1)[1]}",
                            partial(_built_each, mask_maker, a_maker, b_maker), _where, kernel)
-    for n in VALUE_SIZES:
-        condition = partial(values, "bool", n, arg=_CONDITION)
-        yield Case("where", f"np.where(c, a, b) f64 n={n} a and b=signalling and negative NaNs",
-                   partial(_built_each, condition, partial(unusual_nans, "f64", n), partial(_unusual_nans_reversed, n)),
-                   _where, "where_f64")
-        array = partial(values, "f64", n, arg="a")
-        for text, scalar, taken in _WHERE_SCALARS:
-            if not taken:
-                continue
-            yield Case("where", f"np.where(c, a, {text}) f64 n={n}", partial(_built_each, condition, array, scalar),
-                       _where, "where_f64")
-            yield Case("where", f"np.where(c, {text}, b) f64 n={n}", partial(_built_each, condition, scalar, array),
-                       _where, "where_f64")
+            if dtype != "i64":
+                yield Case("where", f"np.where(c, a, b) {dtype} n={n} a and b=signalling and negative NaNs",
+                           partial(_built_each, condition, partial(unusual_nans, dtype, n),
+                                   partial(_unusual_nans_reversed, dtype, n)),
+                           _where, kernel)
+            for text, scalar, taken in _WHERE_SCALARS[dtype]:
+                if not taken:
+                    continue
+                yield Case("where", f"np.where(c, a, {text}) {dtype} n={n}",
+                           partial(_built_each, condition, a_maker, scalar), _where, kernel)
+                yield Case("where", f"np.where(c, {text}, b) {dtype} n={n}",
+                           partial(_built_each, condition, scalar, b_maker), _where, kernel)
 
 
 def _where_layout_cases() -> Iterator[Case]:
@@ -4161,7 +4263,8 @@ def _where_shape_cases(dtype: str, kernel: str) -> Iterator[Case]:
     """Yield `np.where(c, a, b)` with arrays of more than one dimension, and shapes that broadcast.
 
     Arrays of one shape and C order are taken whatever their number of
-    dimensions. Shapes that differ are NumPy's to broadcast or refuse.
+    dimensions, and so is such an array beside a scalar. Shapes that differ
+    are NumPy's to broadcast or refuse.
 
     Args:
         dtype: Element type of `a` and `b`, as a spec name.
@@ -4191,44 +4294,61 @@ def _where_shape_cases(dtype: str, kernel: str) -> Iterator[Case]:
     for text, c_maker, a_maker, b_maker, expect in shapes:
         yield Case("where", f"np.where(c, a, b) {dtype} {text}", partial(_built_each, c_maker, a_maker, b_maker),
                    _where, expect)
-    if dtype == "f64":
-        yield Case("where", "np.where(c, a, nan) f64 c and a two-dimensional",
-                   partial(_built_each, _reshaped(c), _reshaped(a), partial(_given, float("nan"))), _where, kernel)
-        yield Case("where", "np.where(c, 0, b) f64 c and b three-dimensional",
-                   partial(_built_each, _cube(c), partial(_given, 0), _cube(b)), _where, kernel)
-        yield Case("where", "np.where(c, a, nan) f64 c two-dimensional, a of one dimension",
-                   partial(_built_each, _reshaped(c), a, partial(_given, float("nan"))), _where, None)
+    text, scalar = _WHERE_SHAPE_SCALARS[dtype]
+    given = partial(_given, scalar)
+    yield Case("where", f"np.where(c, a, {text}) {dtype} c and a two-dimensional",
+               partial(_built_each, _reshaped(c), _reshaped(a), given), _where, kernel)
+    yield Case("where", f"np.where(c, {text}, b) {dtype} c and b three-dimensional",
+               partial(_built_each, _cube(c), given, _cube(b)), _where, kernel)
+    yield Case("where", f"np.where(c, a, {text}) {dtype} c two-dimensional, a of one dimension",
+               partial(_built_each, _reshaped(c), a, given), _where, None)
 
 
-# Calls of np.where on plain float64 arrays, written other ways: (text,
-# call, taken). The call receives the condition and two float64 arrays.
-_WHERE_SPELLINGS: tuple[tuple[str, Callable, bool], ...] = (
-    ("np.where(c, a, a)", lambda c, a, b: np.where(c, a, a), True),
-    ("np.where(c, b, a)", lambda c, a, b: np.where(c, b, a), True),
-    ("np.where(c, x=a, y=b)", lambda c, a, b: np.where(c, x=a, y=b), False),
-    ("np.where(c, a)", lambda c, a, b: np.where(c, a), False),
-    ("np.where(c, a, b, b)", lambda c, a, b: np.where(c, a, b, b), False),
-    ("np.where(c.astype(int), a, b)", lambda c, a, b: np.where(c.astype(np.int64), a, b), False),
-    ("np.where(c.view(np.uint8), a, b)", lambda c, a, b: np.where(c.view(np.uint8), a, b), False),
-    ("np.where(c, c, c)", lambda c, a, b: np.where(c, c, c), False),
-    ("np.where(c, 1.0, 0.0)", lambda c, a, b: np.where(c, 1.0, 0.0), False),
-    ("np.where(c, 0, nan)", lambda c, a, b: np.where(c, 0, float("nan")), False),
-    ("np.where(c, a, b.astype(np.float32))", lambda c, a, b: np.where(c, a, b.astype(np.float32)), False),
-    ("np.where(c, a.astype(np.float32), b)", lambda c, a, b: np.where(c, a.astype(np.float32), b), False),
-    ("np.where(c, a.astype(np.int64), b)", lambda c, a, b: np.where(c, a.astype(np.int64), b), False),
-    ("np.where(c, a.astype(np.int64), 0)", lambda c, a, b: np.where(c, a.astype(np.int64), 0), False),
-    ("np.where(c, 1.5, b.astype(np.int64))", lambda c, a, b: np.where(c, 1.5, b.astype(np.int64)), False),
-    ("np.where(c, a, b.astype('>f8'))", lambda c, a, b: np.where(c, a, b.astype(">f8")), False),
+# Calls of np.where on plain float64 arrays, written other ways: (text, call,
+# the kernel that takes it or None). The call receives the condition and two
+# float64 arrays, and converts them where its text says so.
+_WHERE_SPELLINGS: tuple[tuple[str, Callable, str | None], ...] = (
+    ("np.where(c, a, a)", lambda c, a, b: np.where(c, a, a), "where_f64"),
+    ("np.where(c, b, a)", lambda c, a, b: np.where(c, b, a), "where_f64"),
+    ("np.where(c, x=a, y=b)", lambda c, a, b: np.where(c, x=a, y=b), None),
+    ("np.where(c, a)", lambda c, a, b: np.where(c, a), None),
+    ("np.where(c, a, b, b)", lambda c, a, b: np.where(c, a, b, b), None),
+    ("np.where(c.astype(int), a, b)", lambda c, a, b: np.where(c.astype(np.int64), a, b), None),
+    ("np.where(c.view(np.uint8), a, b)", lambda c, a, b: np.where(c.view(np.uint8), a, b), None),
+    ("np.where(c, c, c)", lambda c, a, b: np.where(c, c, c), None),
+    ("np.where(c, 1.0, 0.0)", lambda c, a, b: np.where(c, 1.0, 0.0), None),
+    ("np.where(c, 0, nan)", lambda c, a, b: np.where(c, 0, float("nan")), None),
+    ("np.where(c, a, b.astype(np.float32))", lambda c, a, b: np.where(c, a, b.astype(np.float32)), None),
+    ("np.where(c, a.astype(np.float32), b)", lambda c, a, b: np.where(c, a.astype(np.float32), b), None),
+    ("np.where(c, a.astype(np.int64), b)", lambda c, a, b: np.where(c, a.astype(np.int64), b), None),
+    ("np.where(c, a.astype(np.int64), 0)", lambda c, a, b: np.where(c, a.astype(np.int64), 0), "where_f64"),
+    ("np.where(c, -1, b.astype(np.int64))", lambda c, a, b: np.where(c, -1, b.astype(np.int64)), "where_f64"),
+    ("np.where(c, 1.5, b.astype(np.int64))", lambda c, a, b: np.where(c, 1.5, b.astype(np.int64)), None),
+    ("np.where(c, a.astype(np.int64), b.astype(np.int32))",
+     lambda c, a, b: np.where(c, a.astype(np.int64), b.astype(np.int32)), None),
+    ("np.where(c, a.astype(np.float32), b.astype(np.float32))",
+     lambda c, a, b: np.where(c, a.astype(np.float32), b.astype(np.float32)), "where_f32"),
+    ("np.where(c, a.astype(np.float32), 0.5)", lambda c, a, b: np.where(c, a.astype(np.float32), 0.5), "where_f32"),
+    ("np.where(c, nan, b.astype(np.float32))",
+     lambda c, a, b: np.where(c, float("nan"), b.astype(np.float32)), "where_f32"),
+    ("np.where(c, a.astype(np.float32), np.float64(0.5))",
+     lambda c, a, b: np.where(c, a.astype(np.float32), np.float64(0.5)), None),
+    ("np.where(c, a.astype(np.float32), b.astype(np.float16))",
+     lambda c, a, b: np.where(c, a.astype(np.float32), b.astype(np.float16)), None),
+    ("np.where(c, a, b.astype('>f8'))", lambda c, a, b: np.where(c, a, b.astype(">f8")), None),
+    ("np.where(c, a.astype('>f4'), b.astype('>f4'))",
+     lambda c, a, b: np.where(c, a.astype(">f4"), b.astype(">f4")), None),
+    ("np.where(c, a.astype('>f4'), 0.5)", lambda c, a, b: np.where(c, a.astype(">f4"), 0.5), None),
 )
 
 
 def where_cases() -> Iterator[Case]:
     """Yield the cases of `np.where(c, a, b)`.
 
-    float64 and int64 pairs are taken, the int64 ones by the float64 kernel
-    moving bit patterns, and so are float64 arrays beside a scalar that keeps
-    the result float64. Everything else, and a condition holding a byte other
-    than 0 or 1, is NumPy's.
+    float64, int64 and float32 pairs are taken, the int64 ones by the float64
+    kernel moving bit patterns, and so are arrays of those types beside a
+    scalar that keeps the result of the array's type. Everything else, and a
+    condition holding a byte other than 0 or 1, is NumPy's.
     """
     yield from _where_value_cases()
     yield from _where_layout_cases()
@@ -4238,15 +4358,12 @@ def where_cases() -> Iterator[Case]:
         condition = partial(values, "bool", n, arg=_CONDITION)
         floats = partial(values, "f64", n, arg="a")
         others = partial(values, "f64", n, arg="b")
-        for text, call, taken in _WHERE_SPELLINGS:
-            yield Case("where", f"{text} f64 n={n}", partial(_built_each, condition, floats, others), call,
-                       "where_f64" if taken else None)
-        for dtype in _WHERE_KERNELS:
+        for text, call, kernel in _WHERE_SPELLINGS:
+            yield Case("where", f"{text} f64 n={n}", partial(_built_each, condition, floats, others), call, kernel)
+        for dtype, kernel in _WHERE_KERNELS.items():
             array = partial(values, dtype, n, arg="a")
-            for text, scalar, taken in _WHERE_SCALARS:
-                # Beside an int64 array no scalar is taken: a float changes the
-                # result's type, and an int is NumPy's to fit.
-                expect = "where_f64" if taken and dtype == "f64" else None
+            for text, scalar, taken in _WHERE_SCALARS[dtype]:
+                expect = kernel if taken else None
                 yield Case("where", f"np.where(c, a, {text}) {dtype} n={n}",
                            partial(_built_each, condition, array, scalar), _where, expect)
                 yield Case("where", f"np.where(c, {text}, b) {dtype} n={n}",
@@ -4254,19 +4371,22 @@ def where_cases() -> Iterator[Case]:
         if n:
             for byte in BAD_MASK_BYTES:
                 bad = partial(_bad_mask, n, byte)
-                for dtype in _WHERE_KERNELS:
-                    yield Case("where", f"np.where(c, a, b) {dtype} n={n} c bytes are {byte}",
-                               partial(_built_each, bad, partial(values, dtype, n, arg="a"),
-                                       partial(values, dtype, n, arg="b")), _where, None)
-                yield Case("where", f"np.where(c, a, nan) f64 n={n} c bytes are {byte}",
-                           partial(_built_each, bad, floats, partial(_given, float("nan"))), _where, None)
-                # With a scalar the binding checks the condition block by block;
-                # this one is clean until its last element.
+                # With a scalar the binding checks the condition block by
+                # block; this one is clean until its last element.
                 late = partial(_late_bad_mask, n, byte)
-                yield Case("where", f"np.where(c, nan, b) f64 n={n} c bytes are {byte} at the end only",
-                           partial(_built_each, late, partial(_given, float("nan")), others), _where, None)
-                yield Case("where", f"np.where(c, a, b) f64 n={n} c bytes are {byte} at the end only",
-                           partial(_built_each, late, floats, others), _where, None)
+                for dtype in _WHERE_KERNELS:
+                    array = partial(values, dtype, n, arg="a")
+                    other = partial(values, dtype, n, arg="b")
+                    text, scalar = _WHERE_SHAPE_SCALARS[dtype]
+                    given = partial(_given, scalar)
+                    yield Case("where", f"np.where(c, a, b) {dtype} n={n} c bytes are {byte}",
+                               partial(_built_each, bad, array, other), _where, None)
+                    yield Case("where", f"np.where(c, a, {text}) {dtype} n={n} c bytes are {byte}",
+                               partial(_built_each, bad, array, given), _where, None)
+                    yield Case("where", f"np.where(c, {text}, b) {dtype} n={n} c bytes are {byte} at the end only",
+                               partial(_built_each, late, given, other), _where, None)
+                    yield Case("where", f"np.where(c, a, b) {dtype} n={n} c bytes are {byte} at the end only",
+                               partial(_built_each, late, array, other), _where, None)
 
 
 # ------------------------------------------------------------- accumulate

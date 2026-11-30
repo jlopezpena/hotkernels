@@ -553,17 +553,20 @@ def _nonzero_2d(function: Callable[[np.ndarray], tuple]) -> tuple:
     return function(_stride_mask().reshape(PROBE_ROWS, -1))
 
 
-def _where() -> np.ndarray:
-    """Probe the function hook: `np.where(mask, a, b)` on float64, with a mask True at every PROBE_STRIDE-th position.
+def _where(dtype: type = np.float64) -> np.ndarray:
+    """Probe the function hook: `np.where(mask, a, b)`, with a mask True at every PROBE_STRIDE-th position.
 
     The two arrays differ at every position, so an element taken from the
     wrong one fails the probe. The first element of `a`, which is taken, and
     the second of `b`, which is taken too, are -0.0.
 
+    Args:
+        dtype: Element type of `a` and `b`: np.float64 or np.float32.
+
     Returns:
         What the call returned.
     """
-    a = np.arange(PROBE_N, dtype=np.float64)
+    a = np.arange(PROBE_N, dtype=dtype)
     b = -a - 1.0
     a[0] = -0.0
     b[1] = -0.0
@@ -1078,6 +1081,7 @@ HOOKS: tuple[Hook, ...] = (
         Probe("nonzero_bool", partial(_nonzero, np.where)),
         Probe("nonzero_2d_bool", partial(_nonzero_2d, np.where)),
         Probe("where_f64", _where),
+        Probe("where_f32", partial(_where, np.float32)),
     )),
     Hook("function.clip", FUNCTION, (
         Probe("clip_f32", partial(_clip, np.float32)),
@@ -1248,6 +1252,7 @@ KERNELS: tuple[KernelInfo, ...] = (
     KernelInfo("searchsorted_i64", "np.searchsorted", "int64", "searchsorted", ("method.searchsorted",)),
     KernelInfo("searchsorted_right_i64", "  side='right'", "int64", "searchsorted", ("method.searchsorted",)),
     KernelInfo("interp_f64", "np.interp", "float64", "interp", ("function.interp",)),
+    KernelInfo("where_f32", "np.where(c, a, b)", "float32", "where", ("function.where",)),
     KernelInfo("where_f64", "np.where(c, a, b)", "float64", "where", ("function.where",)),
     # np.maximum.accumulate does not fit the report's column of 19 characters.
     KernelInfo("cummax_i64", "maximum.accumulate", "int64", "accumulate", ("ufunc.accumulate",)),
