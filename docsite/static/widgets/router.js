@@ -44,7 +44,7 @@ const HOOKS = {
 const C_KERNELS = {
   cast_u8_f32: "ARM64", compress_i16: "ARM64", compress_u8: "ARM64", isin_i32: "ARM64", maskfill_f32: "ARM64",
   argsort_f64: "both", argsort_i64: "both", argsort_u64: "both",
-  nanmean_cols_f64: "both", nanstd_cols_f64: "both", nanmin_cols_f64: "both", nanmax_cols_f64: "both",
+  nanmean_cols_f64: "both", nanstd_cols_f64: "both", nanmin_cols_f64: "x86-64", nanmax_cols_f64: "x86-64",
 };
 
 // What can serve a call.
@@ -489,7 +489,8 @@ function layoutsOf(statement) {
 function written(name) {
   const where = C_KERNELS[name];
   if (!where) return "assembly";
-  return where === "both" ? "C" : "C on ARM64, assembly on x86-64";
+  if (where === "both") return "C";
+  return where === "ARM64" ? "C on ARM64, assembly on x86-64" : "C on x86-64, assembly on ARM64";
 }
 
 // Works out the path a call takes. Returns the boxes of the figure in order.
