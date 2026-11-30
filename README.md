@@ -1,21 +1,38 @@
 # hotkernels
 
-Fast kernels for the NumPy operations where NumPy is slow, delivered as a zero-friction drop-in: hand-written assembly where it can actually win, plain C where the compiler is already enough.
+Fast kernels for the NumPy operations where NumPy is slow: hand-written ARM64 NEON and x86-64 AVX2 assembly where it beats the compiler and plain C where it does not, which `hotkernels.install()` puts behind single NumPy calls in unmodified code. On top of them, a prototype lazy layer in this repository writes NumPy code down as a graph and computes whole expressions with fused kernels in one pass over memory, leaving the calls it cannot fuse to the kernels of `install()` and the rest to NumPy.
 
 ```python
 import hotkernels
 hotkernels.install()
 ```
 
+The lazy layer with fusion is a prototype, run from a checkout of this repository and not part of the package ([Using the lazy layer](#using-the-lazy-layer-prototype)):
+
+```python
+from prototypes.lazy import fuse, get_lazy
+
+fuse.enable()      # fused kernels on, with hotkernels.install() in effect
+np = get_lazy()    # where `import numpy as np` stood
+```
+
 Kernels are written by coding agents iterating against a judge. The judge checks every kernel against NumPy and times it against NumPy and naive `clang -O3` C.
 
 There are 49 kernels, for 23 NumPy operations and four functions of bottleneck, on two architectures written separately against the same specs: ARM64 NEON for Apple Silicon, and x86-64 AVX2 for Linux on processors of the x86-64-v3 level. Forty-seven return NumPy's result, or bottleneck's, bit for bit, and are what `install()` installs; the two float `np.cumsum` kernels are within a declared tolerance and are installed on request.
 
-Which calls are served, on which element types and under what conditions, is in [Getting started](https://sofeikov.github.io/hotkernels/start/#what-gets-faster). How each kernel works, and where assembly could not win, is in [docs/kernel-findings.md](docs/kernel-findings.md).
+Which calls are served, on which element types and under what conditions, is in [Getting started](https://sofeikov.github.io/hotkernels/start/#what-gets-faster). How each kernel works, and where assembly could not win, is in [docs/kernel-findings.md](docs/kernel-findings.md). How the lazy layer and fusion work is in [docs/lazy-design.md](docs/lazy-design.md) and [docs/lazy-fusion-design.md](docs/lazy-fusion-design.md).
+
+## At a glance
+
+- **`install()` on whole programs, unmodified: 1.00x to 6.00x on nineteen,** the 6.00x this repository's example at its small size on an Apple M4 Max. empyrical's risk statistics on 6 series of 50,400 daily returns run 3.93x faster and scikit-learn's classifier metrics on a million predictions 3.48x on an Apple M1 Pro; a pandas filter is 5.76x on an Apple M4 Max. Ten of the nineteen gain under 1.15x. See [Whole programs](#whole-programs).
+- **`install()` on single calls is faster still.** `x[mask]` on 1,048,576 float32 elements, half selected, is 30.7x faster from Python on the M1 Pro and 14.7x on an Intel Core i5-14600KF. See [NumPy calls from Python](#numpy-calls-from-python).
+- **`install()` with fusion, against plain NumPy, on programs that are expressions on large arrays:** a lid-driven cavity flow on a grid of 401 × 401 is 2.80x faster on the M1 Pro and 3.09x on the i5-14600KF, a weather model's horizontal diffusion on 256 × 256 × 160 points 2.34x and 2.31x, an ocean model's equation of state on 204 × 204 × 26 points 1.68x and 1.69x. `install()` alone gives these three 0.97x to 1.06x. perlin-numpy's fractal noise on an image of 2,048 × 2,048 is 1.96x and 2.04x, where `install()` alone gives it 1.00x on the i5-14600KF. See [Whole programs, fused](#whole-programs-fused-prototype).
+- **Fusion adds nothing where `install()` already serves the calls.** The pandas filter on 30 million elements is 5.14x both ways on the M1 Pro, and scikit-learn's metrics are 3.56x with `install()` and 3.50x with fusion on top.
+- **It loses on small arrays,** where each call it makes at once costs more than NumPy's own. A decision by `np.argmin` on 81,920 samples is 1.65x with `install()` and 1.20x with fusion on the M1 Pro; Karpathy's character RNN is 0.98x of plain NumPy there and 0.97x on the i5-14600KF.
 
 ## Results
 
-**What a program gains depends on how much of its time is spent in calls a kernel takes: from nothing to 6x in the nineteen programs measured.** A single NumPy call gains more, and the sections below go from whole programs down to single calls and then to the kernels themselves. Every figure is from native hardware and is given with its machine and size.
+**What a program gains depends on how much of its time is spent in calls a kernel takes: from nothing to 6x in the nineteen programs measured with `install()`, and with fusion on top of it up to 3.09x on programs where `install()` alone gains nothing, since their time is in expressions.** A single NumPy call gains more. The sections below go from whole programs, with `install()` and then with fusion on top of it, down to single calls and then to the kernels themselves. Every figure is from native hardware and is given with its machine and size.
 
 ### Whole programs
 
@@ -49,7 +66,45 @@ Programs run unmodified, on plain NumPy and again after `hotkernels.install()`, 
 - **Apple M4 Max rows** are nine workloads from `uv run --group workloads delivery workloads --record`, the best of alternating runs, at a load average of 2.12. A workload's size is set by its run time: M is about 100 ms on plain NumPy and S about 10 ms. Both sizes are in [delivery/results/apple-m4-max-workloads.md](delivery/results/apple-m4-max-workloads.md); the design is [docs/workloads-design.md](docs/workloads-design.md), and the nightly runs are drawn on the site's [Over time](https://sofeikov.github.io/hotkernels/report/history/) page.
 - **"Ours" marks a program written in this repository.** The others are libraries called as a user calls them, or published benchmarks copied unchanged. `examples/workload.py` was written to show the effect of the one line and uses eleven of the served operations; on the M1 Pro, on two million elements, it runs in 45 ms on plain NumPy and 8.4 ms with hotkernels.
 - **Ten of the nineteen gain under 1.15x.** Where their time goes instead, program by program, is in the findings documents above.
-- **No whole program has been timed on x86-64** ([issue 205](https://github.com/sofeikov/hotkernels/issues/205)).
+- **On x86-64, the programs of the fusion corpus are timed eagerly under `install()` as well,** on the Intel Core i5-14600KF at the corpus's large size, pinned to one performance core with one BLAS thread (the `install()` column of [docs/lazy-fusion-design.md](docs/lazy-fusion-design.md#another-processor)): `sklearn_metrics` 3.24x, `example` 2.61x, `empyrical_stats` 2.17x, `make_decision` 1.63x, `flame` 1.57x, `azimint_hist` 1.52x, `pandas_filter` 1.23x, `trimesh_mesh` 1.16x, and the other sixteen 1.00x to 1.17x. Two are behind plain NumPy, `azimint_naive` at 0.85x and `mandelbrot2` at 0.94x; unpinned, `azimint_naive`'s two eager runs were level, and why the installed run is slower pinned has not been looked into. Recording the applications with their profile on x86-64 is [issue 205](https://github.com/sofeikov/hotkernels/issues/205).
+
+### Whole programs, fused (prototype)
+
+The same kind of programs, run with the lazy layer's stand-in where `import numpy as np` stood and `fuse.enable()`, which keeps `hotkernels.install()` in effect: an expression the graph holds is computed by fused kernels in one pass, a call that cannot be fused goes to the kernels of `install()` where one takes it, and the rest to NumPy. Against the program on plain NumPy, with the eager program under `install()` beside it:
+
+| Program | What it does | Machine | Size | NumPy | `install()` | `install()` + fusion | `install()` vs NumPy | `install()` + fusion vs NumPy |
+|---|---|---|---|---|---|---|---|---|
+| `pandas_filter` | pandas: `s[s > 0]` on a float64 Series | M1 Pro | 30,000,000 elements | 174.29 ms | 33.91 ms | 33.91 ms | 5.14x | 5.14x |
+| `example` | [examples/workload.py](examples/workload.py) (ours) | M1 Pro | two million elements | 44.96 ms | 8.51 ms | 8.88 ms | 5.28x | 5.06x |
+| `sklearn_metrics` | scikit-learn: ROC, precision-recall, calibration, confusion matrix | M1 Pro | 1,000,000 binary predictions, 300,000 over 10 classes | 981.12 ms | 275.67 ms | 280.26 ms | 3.56x | 3.50x |
+| `cavity_flow` | npbench: lid-driven cavity flow, stencils assigned into a grid | M1 Pro | a grid of 401 × 401, 20 steps | 158.91 ms | 158.62 ms | 56.67 ms | 1.00x | 2.80x |
+| `hdiff` | npbench: horizontal diffusion, a weather-model stencil | M1 Pro | a grid of 256 × 256 × 160 | 69.78 ms | 66.34 ms | 29.87 ms | 1.05x | 2.34x |
+| `veros_eos` | Veros ocean model: equation of state | M1 Pro | a grid of 204 × 204 × 26 | 125.15 ms | 128.66 ms | 74.47 ms | 0.97x | 1.68x |
+| `particle_filter` | A bootstrap particle filter (ours) | M1 Pro | 100,000 particles, 40 steps | 365.67 ms | 327.42 ms | 255.46 ms | 1.12x | 1.43x |
+| `make_decision` | numpy-benchmarks: nearest of 32 symbols for each sample | M1 Pro | 81,920 samples | 144.90 ms | 87.61 ms | 121.08 ms | 1.65x | 1.20x |
+| `regression` | A linear regression by gradient descent (ours) | M1 Pro | 200,000 examples of 16 features, 20 steps | 41.96 ms | 41.58 ms | 35.57 ms | 1.01x | 1.18x |
+| `veros_tke` | Veros ocean model: turbulent kinetic energy | M1 Pro | a grid of 204 × 204 × 26 | 100.72 ms | 98.25 ms | 87.08 ms | 1.03x | 1.16x |
+| `char_rnn` | Karpathy's min-char-rnn.py | M1 Pro | 30 iterations, 100 hidden units | 31.90 ms | 28.40 ms | 32.65 ms | 1.12x | 0.98x |
+| `sklearn_metrics` | scikit-learn: ROC, precision-recall, calibration, confusion matrix | i5-14600KF | 1,000,000 binary predictions, 300,000 over 10 classes | 1,025.79 ms | 316.25 ms | 321.34 ms | 3.24x | 3.19x |
+| `cavity_flow` | npbench: lid-driven cavity flow, stencils assigned into a grid | i5-14600KF | a grid of 401 × 401, 20 steps | 199.82 ms | 199.33 ms | 64.73 ms | 1.00x | 3.09x |
+| `example` | [examples/workload.py](examples/workload.py) (ours) | i5-14600KF | two million elements | 36.63 ms | 14.06 ms | 14.15 ms | 2.61x | 2.59x |
+| `hdiff` | npbench: horizontal diffusion, a weather-model stencil | i5-14600KF | a grid of 256 × 256 × 160 | 178.19 ms | 167.70 ms | 77.03 ms | 1.06x | 2.31x |
+| `veros_eos` | Veros ocean model: equation of state | i5-14600KF | a grid of 204 × 204 × 26 | 234.84 ms | 235.21 ms | 139.26 ms | 1.00x | 1.69x |
+| `veros_tke` | Veros ocean model: turbulent kinetic energy | i5-14600KF | a grid of 204 × 204 × 26 | 176.90 ms | 169.86 ms | 128.05 ms | 1.04x | 1.38x |
+| `particle_filter` | A bootstrap particle filter (ours) | i5-14600KF | 100,000 particles, 40 steps | 388.52 ms | 356.90 ms | 328.66 ms | 1.09x | 1.18x |
+| `make_decision` | numpy-benchmarks: nearest of 32 symbols for each sample | i5-14600KF | 81,920 samples | 116.34 ms | 71.56 ms | 98.67 ms | 1.63x | 1.18x |
+| `black_scholes` | dpbench: Black-Scholes option pricing | i5-14600KF | 2,000,000 options | 78.88 ms | 78.76 ms | 70.58 ms | 1.00x | 1.12x |
+| `char_rnn` | Karpathy's min-char-rnn.py | i5-14600KF | 30 iterations, 100 hidden units | 22.36 ms | 19.37 ms | 23.16 ms | 1.15x | 0.97x |
+| `attention` | A transformer block in float32 (ours) | i5-14600KF | 256 tokens of width 256, 4 heads, 4 blocks | 53.93 ms | 53.94 ms | 58.24 ms | 1.00x | 0.93x |
+| `azimint_naive` | NPBench: mean intensity per radial bin, one mask per bin | i5-14600KF | 200,000 elements | 60.97 ms | 71.51 ms | 71.56 ms | 0.85x | 0.85x |
+
+- **Apple M1 Pro rows** are from `uv run --group apps --group workloads python -m prototypes.lazy.programs.fusion_time --size large`, macOS, CPython 3.13, NumPy 2.5.5, the ways timed in turn and the quickest of 5 rounds, at load averages of 1.7 to 2.2. All twenty-six programs of the corpus are in [docs/lazy-fusion-design.md](docs/lazy-fusion-design.md#the-tables-taken-again-in-turn).
+- **Intel Core i5-14600KF rows** are from the same command under Linux, CPython 3.13, NumPy 2.5.5, pinned to one performance core with one BLAS thread (`OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 taskset -c 6`) while other work ran, at load averages of 2.1 to 3.5. So a program's matrix products run on one thread there, and the two machines' tables are not expected to agree. All twenty-six are in [docs/lazy-fusion-design.md](docs/lazy-fusion-design.md#another-processor). There, 78 of the 81 fused kernels are their compiled C, which clang vectorises as well as the assembly the tool writes for that processor.
+- **The columns.** NumPy is the program on plain NumPy with nothing installed, and every ratio is against it. `install()` is the same eager program after `hotkernels.install()`, what the package gives. `install()` + fusion is the program with the stand-in and `fuse.enable()`, with `install()` in effect. The results of the ways under `install()` are compared bit for bit before anything is printed. `fusion_time --plain` adds the lazy and fused runs with nothing installed, which is not how the layer is used; the design gives them as a secondary table.
+- **Where a program is expressions on large arrays, the gain is fusion's.** `install()` alone gives the cavity flow, the horizontal diffusion and the equation of state 0.97x to 1.06x, and fusion takes them to 1.68x to 3.09x.
+- **Where the time is in calls `install()` serves, fusion keeps the gain and adds nothing.** The pandas filter, `example` and `sklearn_metrics` are within 4% of the eager program under `install()` on both machines.
+- **Where it loses.** On small arrays each call the layer makes at once costs more than NumPy's own: `make_decision` keeps 1.18x to 1.20x of NumPy but is 0.72x to 0.73x of the eager program under `install()`, and the character RNN is behind plain NumPy on both machines. On the i5-14600KF the transformer block is 0.93x, the layer's own cost, and `azimint_naive` is 0.85x, which is the eager run under `install()` when pinned, as the bullets above say; fused it is level with that run.
+- **Ten programs from other codebases** (perlin-numpy, the convolutional network of *Deep Learning from Scratch*, Matplotlib's hill shading, pvlib's solar position, scikit-image's colour difference, scikit-learn's perceptron, SALib, prysm, Astropy's models and python_speech_features), fused under `install()` against plain NumPy at their large size, the quickest of 7 rounds: 0.94x to 2.04x on the i5-14600KF, perlin-numpy 2.04x, Matplotlib's hill shading 1.23x, prysm 1.15x and scikit-learn's perceptron 0.94x; 0.98x to 1.96x on the M1 Pro, perlin-numpy 1.96x and Astropy's models 1.16x. `install()` alone gains on one of them on the i5-14600KF, the convolutional network, 1.08x. At their small size seven of the ten are behind NumPy on the i5-14600KF and eight on the M1 Pro, at 0.83x to 0.99x. They are in [docs/lazy-codebases-findings.md](docs/lazy-codebases-findings.md).
 
 ### NumPy calls from Python
 
@@ -179,7 +234,7 @@ Apple M1 Pro and Apple M4 Max with Apple clang 21, Intel Core i5-14600KF on Linu
 - **Kernels** (`kernels/`): 49 kernels for 23 NumPy operations and four functions of bottleneck, each with a spec, a naive C reference and, where assembly beats the C, an assembly version per architecture: 37 for ARM64 and 42 for x86-64. Each kernel's `attempts.md` lists every optimisation tried, kept or not.
 - **The package** (`hotkernels/`): what a user installs. A C extension points NumPy at the kernels, and `install()`, `uninstall()`, `enabled()` and `report()` control it. `install()` installs the 43 kernels that return NumPy's result bit for bit, and the 4 that return bottleneck's for its `nanmean`, `nanstd`, `nanmin` and `nanmax` once bottleneck is imported (pandas and empyrical call them instead of NumPy's); `install(inexact=True)` the other two.
 - **The delivery tool** (`delivery/`): tests and times the package from Python. Recorded timings are in `delivery/results/`.
-- **A prototype of a lazy NumPy layer** (`prototypes/lazy/`): the design in [docs/lazy-design.md](docs/lazy-design.md) written out to be read and tried, with its tests in `tests/test_lazy_prototype.py` and `tests/test_lazy_graphs.py`. With it, fusion ([docs/lazy-fusion-design.md](docs/lazy-fusion-design.md)): eighty kernels in `prototypes/lazy/kernels/`, fourteen written by hand and the rest by `prototypes/lazy/make_kernel.py` from the names of their shapes, which compute a whole expression in one pass, block by block; checked by the judge and tested in `tests/test_lazy_fusion.py` and `tests/test_lazy_at_once.py`. None of it is part of the package.
+- **The lazy layer with fusion, a prototype** (`prototypes/lazy/`): `get_lazy()` gives a stand-in for the `numpy` module whose arrays write NumPy calls down as a graph ([docs/lazy-design.md](docs/lazy-design.md)), and with `fuse.enable()` an expression on float64 arrays in that graph is computed by fused kernels in one pass, block by block, with NumPy's bits, while `hotkernels.install()` serves the calls it cannot fuse ([docs/lazy-fusion-design.md](docs/lazy-fusion-design.md)). Eighty-one fused kernels in `prototypes/lazy/kernels/`, checked by the judge as the package's kernels are: fifteen written by hand and sixty-six by `prototypes/lazy/make_kernel.py` from the names of their shapes. All eighty-one are NEON assembly on ARM64; on x86-64 three are AVX2 assembly and the other seventy-eight their compiled C. Twenty-seven programs in `prototypes/lazy/programs/corpus.py`, twenty-six of them timed, and ten from other codebases in `codebases.py`, with the tools that time them, mine them for shapes and measure what fusion could still take. Tested in `tests/test_lazy_*.py`. None of it is part of the package.
 - **An example** (`examples/workload.py`): a NumPy program written without hotkernels in mind, used to show the effect of the one line.
 - **Release tooling** (`release/`, `release-notes/`): the notes each pull request leaves, and the commands that turn them into a release. Publishing to PyPI runs in [`.github/workflows/release.yml`](.github/workflows/release.yml).
 - **The documentation site** (`docsite/`): the pages published at [sofeikov.github.io/hotkernels](https://sofeikov.github.io/hotkernels/), with a technical report on how all of this works. Its figures are read from the files above when it is built.
@@ -214,6 +269,50 @@ hotkernels.uninstall()          # NumPy is exactly as it was
 - A kernel takes a call only when the array is a plain contiguous `ndarray` of its element type and every other argument is one it implements. Any other call goes to NumPy as it was written.
 - On any other platform, and on an x86-64 processor without the x86-64-v3 instruction sets, `install()` does nothing and `report()` says why.
 - `python -m hotkernels script.py [args ...]` runs an unmodified script with hotkernels installed; `-m module` runs a module, and `--report` prints the report at the end.
+
+## Using the lazy layer (prototype)
+
+The layer is in this repository and not in the package, so it runs from a checkout, with the toolchain the judge needs. From the repository's root:
+
+```bash
+uv sync                                        # builds hotkernels from kernels/
+uv run python -m prototypes.lazy.build_core    # the layer's C core: optional, the same results without it, only slower
+uv run python -m prototypes.lazy.build_fused   # the fused kernels and the module that runs them
+```
+
+```python
+import numpy
+from prototypes.lazy import fuse, get_lazy
+
+fuse.enable()            # True once build_fused has run; also runs hotkernels.install(), unless install=False
+np = get_lazy()          # where `import numpy as np` stood; NumPy itself is not patched
+
+weights = np.asarray(numpy.random.standard_normal(1_000_000))
+gradient = np.asarray(numpy.random.standard_normal(1_000_000))
+w = weights - 0.1 * gradient    # written down, not computed
+w.gather()                      # an ndarray with NumPy's bits: one fused kernel call, one pass
+fuse.STATS                      # what was planned, which kernels ran, what was left to NumPy
+fuse.disable()                  # also uninstalls hotkernels if enable() installed it
+```
+
+- **What is fused** is an expression on float64 arrays of additions, subtractions, multiplications, divisions, maxima, minima, square roots, comparisons under `np.where`, `np.radians`, `np.degrees` and a few more, and a sum or a mean along a last axis of two to seven elements. Anything else goes to the kernels of `install()` where one takes the call, and to NumPy otherwise.
+- **A call that gives fewer than 32,768 elements is made at once**, as NumPy's call, and not written down. What that costs over NumPy's own call is what a program on small arrays loses.
+- **`get_lazy()` without `fuse.enable()` installs nothing.** For the layer without fusion under the package's kernels, call `hotkernels.install()` yourself.
+- [prototypes/lazy/README.md](prototypes/lazy/README.md) has the rest: what is deferred, the page of a program's graphs, and how the layer is tested.
+
+To time it, with the program on plain NumPy against the eager program and the fused run under `install()`:
+
+```bash
+uv run --group apps --group workloads python -m prototypes.lazy.programs.fusion_time   # the corpus: NumPy, install(), lazy and fused under install()
+uv run --group apps --group workloads python -m prototypes.lazy.programs.fusion_time --plain   # also the lazy runs with nothing installed
+uv run --group apps --group workloads python -m prototypes.lazy.programs.limit         # what no fusion could remove, and what the fused run leaves
+uv run --group apps --group workloads python -m prototypes.lazy.programs.mine          # which shapes of expression occur, and what they cost
+uv run --group apps --group codebases python -m prototypes.lazy.programs.fusion_time --program codebases   # the ten programs of other codebases
+uv run python -m prototypes.lazy.make_kernel "sub(V0,mul(S0,V1))"   # write the fused kernel of a shape
+uv run judge check fuse_add_scaled_f64                              # check a fused kernel, as any other
+```
+
+Each tool takes `--size small` or `--size large` (the default) and `--program NAME`, as often as wanted; `fusion_time` and `limit` time the ways in turn, round after round, and `--runs` sets how many. Run them on a machine that is doing nothing else.
 
 ## Using the judge
 
@@ -310,19 +409,26 @@ The tag starts the release workflow, which builds and tests the wheels and waits
 - [docs/survey-design.md](docs/survey-design.md): where NumPy is slow, and which kernels to build in what order
 - [docs/kernel-findings.md](docs/kernel-findings.md): what each kernel achieves, how, and where assembly could not win
 - [docs/delivery-design.md](docs/delivery-design.md): how the kernels reach unmodified NumPy code: the binding, `install()` and `report()`, and how they are tested
-- [docs/applications-findings.md](docs/applications-findings.md): what five whole NumPy programs gain from `install()`, where their time goes, and the gaps that follow; designed in [docs/applications-design.md](docs/applications-design.md). Five more are in [docs/applications-second-findings.md](docs/applications-second-findings.md)
+- [docs/applications-findings.md](docs/applications-findings.md): what five whole NumPy programs gain from `install()`, where their time goes, and the gaps that follow; designed in [docs/applications-design.md](docs/applications-design.md). Five more are in [docs/applications-second-findings.md](docs/applications-second-findings.md), designed in [docs/applications-second-design.md](docs/applications-second-design.md)
 - [docs/workloads-design.md](docs/workloads-design.md): library and benchmark-suite code run both ways, and how the runs are kept over time ([docs/workloads-history-design.md](docs/workloads-history-design.md))
 - [docs/second-shortlist-design.md](docs/second-shortlist-design.md): the second set of kernels, taken from the NumPy calls of a program in use
 - [docs/sort-design.md](docs/sort-design.md), [docs/unique-design.md](docs/unique-design.md), [docs/median-large-design.md](docs/median-large-design.md), [docs/accumulate-rows-design.md](docs/accumulate-rows-design.md), [docs/gradient-step-findings.md](docs/gradient-step-findings.md): the calls served by a different algorithm or by a loop of the binding's own: stable `argsort`, `np.unique`, `np.median`, accumulations down the columns of a matrix, and `w -= b`
-- [docs/coverage-gaps-design.md](docs/coverage-gaps-design.md): the calls a production pipeline made that no kernel took, which of them get a kernel and which do not
+- [docs/coverage-gaps-design.md](docs/coverage-gaps-design.md): the calls a production pipeline made that no kernel took, which of them get a kernel and which do not; the ARM64 side is [docs/coverage-gaps-arm64.md](docs/coverage-gaps-arm64.md)
+- [docs/bottleneck-design.md](docs/bottleneck-design.md), [docs/argmax-rows-design.md](docs/argmax-rows-design.md), [docs/clip-in-place-design.md](docs/clip-in-place-design.md), [docs/searchsorted-right-design.md](docs/searchsorted-right-design.md), [docs/ufunc-lane-design.md](docs/ufunc-lane-design.md): bottleneck's NaN-aware reductions, which pandas and empyrical call in place of NumPy's; `argmax` and `argmin` along the rows of a matrix; `np.clip(x, lo, hi, out=x)`; `np.searchsorted(a, v, side='right')` and `np.digitize`'s default; and element-by-element calls on small arrays through NumPy's own loops
+- [docs/fmax-references-design.md](docs/fmax-references-design.md): a proposal for references that let the `fmax` kernels have ARM64 assembly where NumPy's builds differ
+- [docs/polars-design.md](docs/polars-design.md): a proposal on whether the kernels can serve Polars as well, and what a probe found
 - [docs/two-sizes-design.md](docs/two-sizes-design.md): a second length for `np.searchsorted` and `np.interp`, so their kernels can serve real calls
 - [docs/release-design.md](docs/release-design.md): how a release is made and published, and who can publish
+- [docs/numpy-tests-ci-design.md](docs/numpy-tests-ci-design.md): NumPy's own test suite run with hotkernels installed, in CI and before every release
 - [docs/x86-64-design.md](docs/x86-64-design.md): the second architecture: what to target, what changes, and how the kernels are carried over
-- [docs/lazy-design.md](docs/lazy-design.md): a proposal for a lazy array type, `hotkernels.get_lazy()`, whose graph is what fusing operations would need
-- [docs/lazy-fusion-design.md](docs/lazy-fusion-design.md): fusion by pattern on that graph: which expressions kernels may compute, how an expression is run block by block with a kernel for every step, the eighty kernels, what twenty-six programs gain or lose, and what is left to gain on them
+- [docs/lazy-design.md](docs/lazy-design.md): the lazy layer: a stand-in for the `numpy` module whose arrays write NumPy calls down as a graph, which is what fusing operations needs. Getting the graphs out and drawing them are [docs/lazy-recording-design.md](docs/lazy-recording-design.md) and [docs/lazy-graph-page-design.md](docs/lazy-graph-page-design.md)
+- [docs/lazy-fusion-design.md](docs/lazy-fusion-design.md): fusion by pattern on that graph: which expressions kernels may compute, how an expression is run block by block with a kernel for every step, the eighty-one kernels, what the twenty-six programs of the corpus gain or lose on an Apple M1 Pro and on an Intel Core i5-14600KF, and what is left to gain on them
+- [docs/lazy-codebases-findings.md](docs/lazy-codebases-findings.md): ten programs from other codebases with `install()` and with fusion, what they gain, and what got in the way
+- [docs/lazy-inexact-design.md](docs/lazy-inexact-design.md): what a fused kind that is not bit-identical, with vector `cos`, `sin` and `exp`, would be worth; measured, and left for a decision
 - [docs/distribution-design.md](docs/distribution-design.md): what a release contains: wheels, the source distribution, other platforms, `python -m hotkernels`
 - [AGENTS.md](AGENTS.md): rules for coding agents working in this repository
 - [kernels/README.md](kernels/README.md): how to add a kernel
+- [docs/goal-spec-template.md](docs/goal-spec-template.md): the prompt for an agent's run that writes or tunes one kernel
 
 ## Licence
 

@@ -16,8 +16,10 @@
 // expressions, was not in use), and a planner hooked into evaluate.planner
 // recorded what
 // fuse.find read off the graph, fuse.canonical's name for it, and fuse.tile's
-// cover with the library of the eighty kernels in prototypes/lazy/kernels/,
-// whose shapes were read off their oracles by fuse.load_library. The module
+// cover with the library of the eighty kernels then in prototypes/lazy/kernels/,
+// whose shapes were read off their oracles by fuse.load_library. The library
+// has eighty-one since: the one added, np.where(a <= s, b, c), is a shape
+// none of these expressions has, so their covers are the same with it. The module
 // _fused was not built for this: the library's table of names was given to
 // load_library directly, which is all planning reads of it. Only the labels
 // of the numbers are the source's spellings (dt / dx**2, v15) where Python

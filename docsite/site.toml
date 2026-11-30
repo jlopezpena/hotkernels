@@ -15,7 +15,7 @@ repo = "https://github.com/sofeikov/hotkernels"
 path = ""
 source = "index.md"
 title = "hotkernels"
-summary = "Hand-written ARM64 kernels for the NumPy operations where NumPy is slow, installed with one line and checked against NumPy bit for bit."
+summary = "Hand-written kernels for the NumPy operations where NumPy is slow, ARM64 NEON for Apple Silicon and x86-64 AVX2 for Linux, installed with one line and checked against NumPy bit for bit; and, in a prototype, kernels that compute a whole expression in one pass."
 layout = "home"
 
 [[page]]
@@ -100,7 +100,7 @@ path = "report/x86-64"
 source = "report/x86-64.md"
 title = "The same kernels on a second architecture"
 label = "A second architecture"
-summary = "The 23 kernels written again for x86-64 with AVX2: what carried over from ARM64, what did not, and what they are worth where NumPy already has vector loops."
+summary = "The 49 kernels for x86-64 with AVX2, written against the same specs and judge as ARM64: what carried over, what did not, and what they are worth where NumPy already has vector loops."
 layout = "report"
 
 [[page]]
@@ -124,7 +124,7 @@ path = "report/fusion-results"
 source = "report/fusion-results.md"
 title = "What fusion gained, and what is left"
 label = "Fusion's results"
-summary = "Twenty-six programs run four ways, with hotkernels.install() in effect: where fusion wins, where it costs, and what no fusion could take."
+summary = "Twenty-six programs run four ways and ten more from other codebases, on an Apple M1 Pro and an Intel Core i5-14600KF, with hotkernels.install() in effect: where fusion wins, where it costs, and what no fusion could take."
 layout = "report"
 
 [[page]]

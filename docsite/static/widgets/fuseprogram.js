@@ -11,9 +11,11 @@
 // of prototypes/lazy (NumPy 2.5.5, CPython 3.12, the layer in Python without
 // its C core), and a planner hooked into
 // evaluate.planner recorded the steps fuse._Program wrote for fuse.tile's cover
-// with the library of the eighty kernels in prototypes/lazy/kernels/ (read off
-// their oracles by fuse.load_library; the module _fused itself was not built,
-// since planning reads only its table of names). A step is the kernel, then
+// with the library of the eighty kernels then in prototypes/lazy/kernels/ (read
+// off their oracles by fuse.load_library; the module _fused itself was not
+// built, since planning reads only its table of names). The library has
+// eighty-one since: the one added, np.where(a <= s, b, c), is a shape none of
+// these expressions has, so their programs are the same with it. A step is the kernel, then
 // where it writes, then the places of the arrays and numbers it reads, as
 // _fused.program takes it. The cavity flow's update of u is npbench's line as
 // the corpus runs it; the chain and the expression no shape fits are written

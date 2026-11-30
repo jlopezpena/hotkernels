@@ -47,6 +47,8 @@ Read the two columns as two different stories. At a million elements the number 
 
 **A whole program.** `examples/workload.py` in the repository is an ordinary NumPy script, written with no knowledge of hotkernels: it cleans a signal, summarises an 8-bit image and looks up some ids, using eleven of these operations on two million elements. It runs in **45 ms on plain NumPy and 8.4 ms with the one line added**, and every result is identical bit for bit.
 
+**Whole programs.** The repository's README times nineteen programs on an Apple M1 Pro and an Apple M4 Max, some written in the repository and the others libraries called as a user calls them or published benchmarks, on plain NumPy and with `install()`: they gain from 1.00x to 6.00x, by how much of their time is in calls a kernel takes. Where the rest of their time goes, program by program, is in [docs/applications-findings.md](https://github.com/sofeikov/hotkernels/blob/main/docs/applications-findings.md) and [docs/applications-second-findings.md](https://github.com/sofeikov/hotkernels/blob/main/docs/applications-second-findings.md). With the lazy layer's fusion on top, in the prototype, twenty-six programs at their large size on the M1 Pro run 0.98x to 5.14x of plain NumPy fused with `install()` in effect, where `install()` alone gives 0.97x to 5.28x: fusion's own gain is on expressions on large arrays, the cavity flow 2.80x where `install()` alone gives 1.00x. Every program, both ways and on both architectures, is in [what fusion gained]([[ root ]]report/fusion-results/).
+
 **The cost of being there.** A call that reaches a hook and is not served costs 0.3 to 1.5 ns more than on plain NumPy: `x[3]` takes 66.7 ns on plain NumPy and 66.6 ns with hotkernels. Hooks that read keyword arguments cost a little more, and on calls that cost more: `np.clip(x, -0.5, None)`, which no kernel serves, goes from 1.02 µs to 1.04 µs.
 
 ## What the kernels do: timings as native functions
@@ -71,7 +73,7 @@ Three patterns are worth reading out of that table:
 
 - **Machine.** Apple M1 Pro, macOS, NumPy 2.5.5, Apple clang 21. Native, one core.
 - **Method.** 30 interleaved samples per contender per size; ratio of medians; paired bootstrap interval, as in [chapter 3]([[ root ]]report/judge/#deciding-what-faster-means).
-- **Passes.** Most rows come from one pass on an idle machine. The rows of the eight second-shortlist kernels, the last in the table, are one recorded run each, taken on a quiet machine at a load average of 1.4 to 2.9: locked for six, and `--unlocked` for `fmax_reduce_f64` and `cumfmax_f64`, whose narrowed specs are not yet on the main branch. The `clip` and search rows, marked †, were taken later on a machine that could not be made quiet (load average about 3 for most runs), so each is the mean of ten locked runs. Up to about 65,536 elements those runs agree within 1%; from a million elements up single runs differ by 10 to 15%.
+- **Passes.** Most rows come from one pass on an idle machine. The rows of the eight second-shortlist kernels, the last in the table, are one recorded run each, taken on a quiet machine at a load average of 1.4 to 2.9: locked for six, and `--unlocked` for `fmax_reduce_f64` and `cumfmax_f64`, whose narrowed specs were not yet on the main branch when they were taken. The `clip` and search rows, marked †, were taken later on a machine that could not be made quiet (load average about 3 for most runs), so each is the mean of ten locked runs. Up to about 65,536 elements those runs agree within 1%; from a million elements up single runs differ by 10 to 15%.
 - **Unlocked.** The judge normally refuses to time a kernel whose spec differs from the main branch. The single-pass runs were made in the same change that introduced the specs, with that refusal overridden, and the judge marks such results as untrusted. Nothing was recorded as an official result from those runs for that reason.
 
 ## Where a result is narrower than its number
@@ -127,12 +129,11 @@ The pattern is consistent: the judge verifies what its generated inputs exercise
 - **`np.digitize` with decreasing bins.** It searches the bins reversed, as a view no kernel takes.
 - **`np.interp` with `left`, `right` or `period`**, and with more than 64 sample points per query, where reading the sample points for NaN would cost more than the kernel saves.
 - **One or two element types per operation.** `np.argmax` on int32, `x[mask]` on float16, `np.sum` on int64: all go to NumPy. (NumPy is already fast on several of those.)
-- **One call at a time.** Every kernel the package installs serves one NumPy call, so `a * b + c` is still two passes over memory. Kernels that compute a whole expression in one pass exist only in a prototype outside the package, on [a lazy layer]([[ root ]]report/lazy/) that writes the program down as a graph first; [fusion]([[ root ]]report/fusion/) describes them and [its results]([[ root ]]report/fusion-results/) what they gained on twenty-six programs.
+- **One call at a time.** Every kernel the package installs serves one NumPy call, so `a * b + c` is still two passes over memory. Kernels that compute a whole expression in one pass exist only in a prototype outside the package, on [a lazy layer]([[ root ]]report/lazy/) that writes the program down as a graph first; [fusion]([[ root ]]report/fusion/) describes them and [its results]([[ root ]]report/fusion-results/) what they gained on twenty-six programs and ten from other codebases, on both architectures.
 - **Plain arrays only.** Subclasses reaching the function, method and indexing hooks go to NumPy.
 - **`np.compress` with `axis` or `out`.** The compress kernels write past the elements they keep, so they never run on a buffer the caller owns.
-- **In-place `clip`.** `np.clip(x, 0, 1, out=x)` goes to NumPy.
-- **No wheels.** Installing compiles the package.
-- **One platform.** macOS on Apple Silicon. Anywhere else `install()` does nothing.
+- **Wheels for CPython 3.11 to 3.14.** With another Python, installing compiles the package.
+- **Two platforms.** macOS on Apple Silicon, and Linux on x86-64 processors of the x86-64-v3 level. Anywhere else `install()` does nothing.
 - **Free-threaded Python** is not supported.
 - **NumPy before 2.3** is not supported. Earlier NumPy 2 releases answer `np.clip` and `np.count_nonzero` slightly differently, and the kernels give the later answer.
 
@@ -146,6 +147,6 @@ Three choices were made provisionally, each with a recommendation the implementa
 | May `clip` read and write the floating-point status register? | Without it the kernel is the compare-and-select loop, which ties the compiler in cache. It is more than "a pure function over its buffers" suggests | Yes, as a stated exception; flags are only ever added |
 | Should float `cumsum` test for overflow once per block instead of four times? | About 12% faster from 256 to 16,384 elements. The proof that infinities land where NumPy has them would no longer hold near the largest finite value | No |
 
-## One machine
+## Three machines
 
-Every figure in this report is from a single Apple M1 Pro. The techniques are general: they rest on latency, ports, prediction and caches, which every modern processor has. The constants are not. The number of accumulators, the block sizes, the thresholds between paths were all tuned to one core by measurement, and another core would want them measured again. The repository contains everything needed to do that: the judge, the specs and the logs. On an Apple Silicon Mac, `uv run judge run <kernel>` reproduces any row of the table above in about half a minute.
+The ARM64 figures in this report are from an Apple M1 Pro, the x86-64 figures of [chapter 9]([[ root ]]report/x86-64/) and of fusion on x86-64 from an Intel Core i5-14600KF, and the workloads [over time]([[ root ]]report/history/) from an Apple M4 Max. The techniques are general: they rest on latency, ports, prediction and caches, which every modern processor has. The constants are not. The number of accumulators, the block sizes, the thresholds between paths were all tuned to one core of each architecture by measurement, and another core would want them measured again. The repository contains everything needed to do that: the judge, the specs and the logs. On an Apple Silicon Mac, `uv run judge run <kernel>` reproduces any row of the table above in about half a minute, and on Linux x86-64 any row of chapter 9's.

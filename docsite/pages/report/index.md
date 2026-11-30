@@ -8,11 +8,13 @@ It is written for someone who has used NumPy for years, is comfortable with the 
 - **The gains come from four ideas**, not from cleverness with instructions: do several elements per step, keep steps independent of each other, never let a branch depend on the data, and respect the caches. [Chapter 2]([[ root ]]report/machine/).
 - **Correctness is decided by a program.** A judge compares each kernel with NumPy on thousands of generated inputs (18,081 for `argmax`), with every buffer placed against memory the process may not touch, and decides with a bootstrap test whether a change made it faster. [Chapter 3]([[ root ]]report/judge/).
 - **The kernels were written by coding agents in a loop** against that judge: [[ data.attempts.total ]] logged attempts across 49 kernels, of which [[ data.attempts.kept ]] were kept and [[ data.attempts.reverted ]] thrown away. [Chapter 4]([[ root ]]report/loop/).
-- **Twenty-one of 22 beat the compiler**, by anything from 1.1x to 23x, and all 22 beat NumPy at every size measured. [Chapters 5]([[ root ]]report/selection/) and [6]([[ root ]]report/arithmetic/).
+- **Assembly beat the compiler for 37 of the 49 kernels on ARM64 and 42 on x86-64**; the others ship as their C. On the M1 Pro all 41 kernels measured there beat NumPy at every size measured. [Chapters 5]([[ root ]]report/selection/) and [6]([[ root ]]report/arithmetic/).
 - **They reach unmodified code** by changing a handful of function pointers inside NumPy. A call no kernel takes costs about a nanosecond more. [Chapter 7]([[ root ]]report/delivery/).
 - **Several results are narrower than their headline**, and the judge has blind spots. [Chapter 8]([[ root ]]report/results/).
+- **Every kernel exists for x86-64 with AVX2 as well**, written against the same specs and the same judge. On an Intel Core i5-14600KF NumPy already has vector loops for `argmax`, `clip` and `astype`, so those gain less; where NumPy is still scalar the gains are of the same kind as on ARM64. [Chapter 9]([[ root ]]report/x86-64/).
 - **A kernel for a whole expression needs the expression whole**, which no hook sees. A lazy layer, designed and prototyped but not in the package, writes NumPy code down as a graph and computes it on request, with NumPy's results bit for bit. [Chapter 10]([[ root ]]report/lazy/).
-- **On that graph, fusion computes an expression in one pass**, with eighty-one kernels that keep NumPy's bits and are checked by the judge. With `hotkernels.install()` in effect, on an Apple M1 Pro, all twenty-six programs it was measured on run within 1% of NumPy's speed or faster, and those made of expressions on large arrays up to 2.80x faster than NumPy; it is a prototype too. [Chapters 11]([[ root ]]report/fusion/) and [12]([[ root ]]report/fusion-results/).
+- **On that graph, fusion computes an expression in one pass**, with eighty-one kernels that keep NumPy's bits and are checked by the judge. With `hotkernels.install()` in effect, against plain NumPy, the programs made of expressions on large arrays run up to 2.80x faster on an Apple M1 Pro and 3.09x on an Intel Core i5-14600KF, both the cavity flow, where `install()` alone gives 1.00x; of the twenty-six programs measured, one is behind NumPy on the M1 Pro, by 2%, and four on the i5-14600KF, by 3% to 15%. It is a prototype too. [Chapters 11]([[ root ]]report/fusion/) and [12]([[ root ]]report/fusion-results/).
+- **The workloads are timed run by run**, on plain NumPy and with `install()`, so a change to the package that made them faster or slower shows where it landed. [Chapter 13]([[ root ]]report/history/).
 
 ## The whole system on one page
 
@@ -23,7 +25,8 @@ flowchart TD
   agent["<b>Coding agent</b><br/>edits one file: kernel.s"]
   judge["<b>Judge</b><br/>lint, thousands of cases on guarded memory,<br/>calling convention, bootstrap timing"]
   log["attempts.md<br/>every attempt, kept or not"]
-  kernels["<b>23 kernels</b><br/>22 assembly, 1 plain C"]
+  kernels["<b>49 kernels</b><br/>ARM64 NEON and x86-64 AVX2,<br/>assembly where it beats the C"]
+  fused["<b>81 fused kernels</b><br/>the lazy layer's prototype,<br/>not in the package"]
   binding["<b>Binding</b><br/>seven kinds of hook, into NumPy and bottleneck"]
   check["<b>Delivery check</b><br/>403,023 calls with and without,<br/>plus NumPy's own test suite"]
   user["<b>Your code</b><br/>import hotkernels; hotkernels.install()"]
@@ -34,6 +37,8 @@ flowchart TD
   judge -.->|"correct and significantly faster: commit<br/>anything else: revert"| agent
   agent --> log
   judge -->|"final verdict"| kernels
+  judge -->|"final verdict"| fused
+  fused -->|"from a clone: fuse.enable(),<br/>with install() in effect"| user
   kernels --> binding
   binding --> check
   check --> user
@@ -42,7 +47,7 @@ flowchart TD
   class user np
 ```
 
-Three things in that picture carry the weight of the project:
+The project's design is in [docs/core-design.md](https://github.com/sofeikov/hotkernels/blob/main/docs/core-design.md). Three things in that picture carry the weight of the project:
 
 1. **The reference.** For every kernel a person writes two small files: a spec that says how to call the kernel and which NumPy expression gives the right answer, and the most naive C loop that computes the same thing. Everything else is measured against these, so they are reviewed by a person and then locked.
 2. **The judge.** It is the only reviewer the assembly ever gets. It has to be strict about correctness and honest about the uncertainty in a timing.
@@ -60,7 +65,7 @@ Each chapter stands on the ones before it, but they are written to be read on th
 
 ## Ground rules for the numbers
 
-Every figure in this report was measured on one machine: an Apple M1 Pro running macOS, NumPy 2.5.5 and Apple clang 21, natively, on a single core. Three kinds of number appear, and they are not interchangeable:
+Every figure in this report was measured natively, and each says which machine it is from. Unless it says otherwise, a figure is from an Apple M1 Pro running macOS, NumPy 2.5.5 and Apple clang 21. The x86-64 figures, in [chapter 9]([[ root ]]report/x86-64/) and at the end of [chapter 12]([[ root ]]report/fusion-results/#another-processor), are from an Intel Core i5-14600KF running Linux, NumPy 2.5.5 and clang 21.1.8, and the workloads of [chapter 13]([[ root ]]report/history/) from an Apple M4 Max. A kernel is timed on a single core. Three kinds of number appear, and they are not interchangeable:
 
 | Number | What is timed | Where it is honest |
 |---|---|---|

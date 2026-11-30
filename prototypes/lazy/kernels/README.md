@@ -8,21 +8,21 @@ prototypes/lazy/kernels/<name>/
   naive.c            the simplest correct C loop
   arm64/kernel.s     NEON assembly, written by hand or by make_kernel.py from the shape's name
   arm64/attempts.md  log of what was tried on ARM64 and what the judge said
-  x86_64/kernel.s    AVX2 assembly, written by make_kernel.py from the shape the oracle computes
+  x86_64/kernel.s    AVX2 assembly, kept where it beats the compiled C (three kernels); absent for the rest
   x86_64/attempts.md log of what was tried on x86-64 and what the judge said
 ```
 
 A fused kernel computes a whole expression in one pass over memory, where NumPy makes one pass per operation and allocates a temporary for each intermediate. A longer expression is computed by several of them, block by block, with what one gives the next kept in the cache. The design is [docs/lazy-fusion-design.md](../../../docs/lazy-fusion-design.md). They are kernels of the lazy layer's prototype and are not built into the `hotkernels` package.
 
 ```bash
-uv run judge check fuse_add_scaled_f64 --unlocked    # lint, then every correctness case against NumPy
-uv run judge run fuse_add_scaled_f64 --unlocked      # the same, then timings against naive C and NumPy
+uv run judge check fuse_add_scaled_f64    # lint, then every correctness case against NumPy
+uv run judge run fuse_add_scaled_f64      # the same, then timings against naive C and NumPy
 uv run python -m prototypes.lazy.build_fused         # assemble them into the module the layer calls
 uv run python -m prototypes.lazy.make_kernel "sub(V0,mul(S0,V1))"    # write the kernel of a shape
-uv run python -m prototypes.lazy.make_kernel --arch x86_64 --all      # write the AVX2 loop of every kernel that has none
+uv run python -m prototypes.lazy.make_kernel --arch x86_64 --all      # the AVX2 loop of every kernel with no x86_64/attempts.md yet, to be timed against its C
 ```
 
-`--unlocked` is needed until a kernel's `spec.py` and `naive.c` are on `main`, as for any new kernel. In the timing tables the `NumPy` column is the spec's oracle, the expression as a program writes it, so the speedup against it is what fusing the expression gains at that size, less what a call from Python costs.
+The judge finds a fused kernel by its name, after looking in `kernels/`, and holds its `spec.py` and `naive.c` to `main` as it holds any kernel's; a new one is checked with `--unlocked` until they are merged. In the timing tables the `NumPy` column is the spec's oracle, the expression as a program writes it, so the speedup against it is what fusing the expression gains at that size, less what a call from Python costs.
 
 ## The kernels written by hand
 

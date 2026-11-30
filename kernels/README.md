@@ -12,6 +12,8 @@ kernels/<name>/
   x86_64/attempts.md   the same for x86-64
 ```
 
+The judge finds a kernel by its name, here first and then in [`prototypes/lazy/kernels/`](../prototypes/lazy/kernels/README.md), which holds the fused kernels of the lazy layer's prototype laid out the same way. Both are locked to `main` alike, and the package builds from this directory alone.
+
 A kernel without a `kernel.s` for the architecture of the machine is a C kernel there: `uv run judge check <name>` verifies its `naive.c` against NumPy, and `uv run judge run <name>` reports the C against NumPy.
 
 ## Adding a kernel
