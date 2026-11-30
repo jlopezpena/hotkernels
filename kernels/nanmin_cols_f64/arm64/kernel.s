@@ -10,14 +10,18 @@
 // elements the last wins, which decides the sign of a zero. The kernel makes
 // two passes, the second only when the first's results say so.
 //
-// The fast pass takes each column's `fminnm` from +inf: one instruction per
-// vector of two columns. It ignores a quiet NaN and gives the same value as
-// bottleneck, so the same bits, except where they can differ:
+// One row is a copy, each NaN made the positive quiet NaN.
+//
+// The fast pass takes each column's `fminnm` from its element in row 0: one
+// instruction per vector of two columns. It ignores a quiet NaN (a NaN in row
+// 0 acts as +inf would) and gives the same value as bottleneck, so the same
+// bits, except where they can differ:
 //   -0.0   `fminnm` takes -0.0 as below +0.0 in either order, where
 //          bottleneck keeps the last zero. A result of +0.0 means no -0.0
 //          was in the column, and is right; -0.0 may be wrong.
-//   +inf   the column held +inf (the answer) or nothing but NaN (NaN).
-//   NaN    a signalling NaN in the column, which `fminnm` makes a quiet NaN.
+//   +inf   the column held +inf and otherwise only NaN: the answer.
+//   NaN    the column held nothing but NaN, or a signalling NaN, which
+//          `fminnm` makes a quiet NaN.
 // If any result is one of these, the exact pass runs every block of columns
 // that has one again, from +inf over all the rows: `fcmge` (extreme >= v) and
 // `bit`, bottleneck's test in its order, so its bits. Its results are never
@@ -37,9 +41,10 @@
 // The fast pass takes the rows in tiles of about TILE_BYTES (SMALL_TILE_BYTES
 // for a matrix larger than the caches), so that a matrix whose blocks are
 // several is read from memory once: for each tile, each block starts from out
-// (from +inf in the first tile), runs over the tile's rows and is stored back
+// (from row 0 in the first tile), runs over the tile's rows and is stored back
 // to out. The exact pass takes all the rows as one tile; taking a column's
-// rows in consecutive runs would give the same bits as well.
+// rows in consecutive runs would give the same bits as well. For a matrix
+// larger than the caches the blocks of 32 and 16 columns load with `ldnp`.
 //
 // A signalling NaN is the one case the results of the fast pass cannot show:
 // `fminnm` makes it a quiet NaN, and the next `fminnm` of that with a number
@@ -55,7 +60,7 @@
 // per tile in the fast pass and -0.0's bits after it, x8 first row of the
 // tile, x9 +inf's bits, x10 rows in the tile, x11 the tile's first row, x12
 // columns done in the tile, x15 the block's first column, x4 the pass (FAST,
-// EXACT_REDO, EXACT_ALL), x2 1 when IOC is to be set again on return.
+// FAST_NT, EXACT_REDO, EXACT_ALL), x2 1 when IOC is to be set again on return.
 
 // Bytes of rows per tile: half the first-level data cache ...
 .set TILE_BYTES, 65536
@@ -109,7 +114,7 @@
 
 // Block of \v accumulators (2 * \v columns) at column x15, over the x10 rows
 // at x11, in the fast pass (\e = 0) or the exact one (\e = 1). The fast pass
-// starts from +inf in the first tile (x8 = 0) and from out otherwise. The
+// starts from row 0 in the first tile (x8 = 0) and from out otherwise. The
 // exact pass first looks for a result it must redo in the block's columns,
 // and skips the block if there is none. Both store to out and go back to
 // choose the next block.
