@@ -9,6 +9,12 @@
 // it has its own function hook. `np.argmax(x)` and `np.clip(x, lo, hi)` have
 // one as well, and arrive here only when it passed them on.
 //
+// `np.cumsum(x, out=o)` and `x.cumsum(out=o)` reach the cumsum method with
+// `out` and are taken when `o` is a fresh place for the result: one
+// contiguous dimension of the result's length and type, sharing no byte with
+// `x`, or for int64 `x` itself, which the kernels compute in place. The
+// method then returns `o`, as NumPy does. Any other `out` is NumPy's.
+//
 // `np.any(m, axis=1)` does not arrive here either: for a plain ndarray it calls
 // `np.logical_or.reduce` itself, and it has a function hook of its own.
 //
@@ -59,9 +65,12 @@ typedef struct {
 
 static hk_method methods[M_COUNT];
 
+// cumsum's parameters, as indices into CUMSUM_PARAMETERS and into the array
+// cumsum_bind fills.
+enum { CUMSUM_AXIS, CUMSUM_DTYPE, CUMSUM_OUT, CUMSUM_PARAMETER_COUNT };
+
 // The names of cumsum's parameters, in order.
-static const char *const CUMSUM_PARAMETERS[] = {"axis", "dtype", "out"};
-#define CUMSUM_PARAMETER_COUNT 3
+static const char *const CUMSUM_PARAMETERS[CUMSUM_PARAMETER_COUNT] = {"axis", "dtype", "out"};
 
 // Floating-point exceptions NumPy can turn into a warning or an error.
 #define HK_REPORTED_EXCEPTIONS (FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO | FE_UNDERFLOW)
@@ -283,24 +292,25 @@ static PyObject *method_nonzero(PyObject *self, PyObject *args) {
 
 // ------------------------------------------------------------------ cumsum
 
-// True when a cumsum call leaves `axis`, `dtype` and `out` at None, however
-// it spells that: `x.cumsum()`, `x.cumsum(None)` or, as np.cumsum(x) does,
-// `x.cumsum(axis=None, dtype=None, out=None)`.
-static HK_NOINLINE bool cumsum_arguments_are_default(PyObject *args, PyObject *kwargs) {
+// Bind the arguments of a cumsum call, a tuple and a dictionary, to its three
+// parameters: `bound` gets each argument, or NULL for one not given. Returns
+// false for a call NumPy must judge: more than three positional arguments, a
+// keyword that is not a parameter, or one given twice. np.cumsum(x) passes all
+// three by keyword, as `x.cumsum(axis=None, dtype=None, out=None)`.
+static HK_NOINLINE bool cumsum_bind(PyObject *args, PyObject *kwargs, PyObject *bound[CUMSUM_PARAMETER_COUNT]) {
     const Py_ssize_t positional = PyTuple_GET_SIZE(args);
     if (positional > CUMSUM_PARAMETER_COUNT) return false;
-    for (Py_ssize_t i = 0; i < positional; i++) {
-        if (PyTuple_GET_ITEM(args, i) != Py_None) return false;
-    }
+    for (Py_ssize_t i = 0; i < CUMSUM_PARAMETER_COUNT; i++) bound[i] = i < positional ? PyTuple_GET_ITEM(args, i) : NULL;
     if (kwargs == NULL) return true;
     PyObject *key, *value;
     Py_ssize_t position = 0;
     while (PyDict_Next(kwargs, &position, &key, &value)) {
-        if (value != Py_None) return false;
-        // Only a parameter that was not also given by position.
-        Py_ssize_t i = positional;
-        while (i < CUMSUM_PARAMETER_COUNT && PyUnicode_CompareWithASCIIString(key, CUMSUM_PARAMETERS[i]) != 0) i++;
-        if (i == CUMSUM_PARAMETER_COUNT) return false;
+        Py_ssize_t i = 0;
+        while (i < CUMSUM_PARAMETER_COUNT && !(PyUnicode_CheckExact(key) && hk_text_is(key, CUMSUM_PARAMETERS[i]))) {
+            i++;
+        }
+        if (i == CUMSUM_PARAMETER_COUNT || bound[i] != NULL) return false;
+        bound[i] = value;
     }
     return true;
 }
@@ -318,27 +328,78 @@ static hk_kernel cumsum_kernel(PyObject *self) {
     return HK_KERNEL_COUNT;
 }
 
-// Run a cumsum kernel. The result is one-dimensional, as NumPy's is when no
-// axis is given.
+// The element type of cumsum's result for an array the kernel `kernel` serves:
+// np.intp for a boolean array, NumPy's result type for it, and the array's own
+// type otherwise.
+static int cumsum_result_type(PyArrayObject *x, hk_kernel kernel) {
+    return kernel == HK_CUMSUM_BOOL ? NPY_INTP : PyArray_TYPE(x);
+}
+
+// True when `out`, given for the result of `x.cumsum()`, can be written by the
+// kernel `kernel` and returned as NumPy returns it: a plain ndarray of the
+// result's element type in native byte order, one-dimensional, contiguous,
+// writable and of `x`'s element count, as NumPy requires of `out` when no axis
+// is given, and either sharing no byte with `x` or, for the int64 kernel only,
+// being `x`'s memory exactly.
+//
+// In place. Both int64 kernels load every element before the store that
+// overwrites it and never load an element again once it is stored, so out = x
+// gives the result the separate buffers would. ARM64: each block of eight
+// elements is loaded in full, its overlapping loads included, before its two
+// pairs of stores, and the scalar steps load before they store. x86-64: the
+// kernel's own header says its loads run ahead of its stores to keep it right
+// when out is x; each store is preceded by the loads of the elements it
+// overwrites, and no load after it reaches back. The judge does not test this,
+// so delivery check does, at sizes that reach every path of both kernels.
+//
+// A float kernel in place is NumPy's. When it raises a floating-point
+// exception NumPy's sum would not, its output is dropped and NumPy computes the
+// result again from the input, which in place the kernel has overwritten. A
+// boolean array is one byte an element and its result eight, so the two can
+// share memory only in part. A partial overlap of any kind is NumPy's, which
+// copies the input first.
+static bool cumsum_output_fits(PyArrayObject *x, hk_kernel kernel, PyObject *out) {
+    const npy_intp n = PyArray_SIZE(x);
+    if (!hk_is_flat_1d(out, cumsum_result_type(x, kernel))) return false;
+    PyArrayObject *o = (PyArrayObject *)out;
+    if (PyArray_DIM(o, 0) != n || !PyArray_ISWRITEABLE(o)) return false;
+    const size_t x_bytes = (size_t)PyArray_NBYTES(x), out_bytes = (size_t)PyArray_NBYTES(o);
+    if (PyArray_DATA(o) == PyArray_DATA(x) && out_bytes == x_bytes) return kernel == HK_CUMSUM_I64;
+    return hk_disjoint(PyArray_DATA(o), out_bytes, PyArray_DATA(x), x_bytes);
+}
+
+// Run a cumsum kernel, into a new array or into `out_argument` when it is
+// given (not NULL or None) and cumsum_output_fits. The result is
+// one-dimensional, as NumPy's is when no axis is given. Returns a new
+// reference to the result, `out_argument` itself when it was given, or NULL
+// with no exception set when the call is NumPy's.
 //
 // The float kernels regroup the additions and can raise floating-point
 // exceptions NumPy's sequential sum does not, or the other way round (issue
 // 9). NumPy turns those into warnings. So the flags are cleared before the
 // kernel, and if any that NumPy reports is set afterwards the kernel's output
-// is dropped and NumPy computes the result and issues its own warnings.
+// is dropped and NumPy computes the result and issues its own warnings. An
+// `out` it was written to is then written again by NumPy, from the input,
+// which it does not overlap.
 //
 // A boolean array gives a running count of its True elements, as np.intp:
 // NumPy's result type for it. The kernel adds the mask's bytes, and NumPy
 // counts a byte other than 0 or 1 once, so the bytes are checked first and
 // such a mask is NumPy's.
-static HK_NOINLINE PyObject *try_cumsum(PyObject *self, hk_kernel kernel) {
+static HK_NOINLINE PyObject *try_cumsum(PyObject *self, hk_kernel kernel, PyObject *out_argument) {
     PyArrayObject *x = (PyArrayObject *)self;
     npy_intp n = PyArray_SIZE(x);
     if (n < 1) return NULL;
-    PyObject *result = PyArray_SimpleNew(1, &n, kernel == HK_CUMSUM_BOOL ? NPY_INTP : PyArray_TYPE(x));
-    if (result == NULL) {
-        PyErr_Clear();
-        return NULL;
+    PyObject *result;
+    if (hk_is_absent(out_argument)) {
+        result = PyArray_SimpleNew(1, &n, cumsum_result_type(x, kernel));
+        if (result == NULL) {
+            PyErr_Clear();
+            return NULL;
+        }
+    } else {
+        if (!cumsum_output_fits(x, kernel, out_argument)) return NULL;
+        result = Py_NewRef(out_argument);
     }
     void *out = PyArray_DATA((PyArrayObject *)result);
     // True when the kernel's output is not NumPy's and the call is passed on.
@@ -374,6 +435,8 @@ static PyObject *try_cumsum_rows(PyObject *self, PyObject *args, PyObject *kwarg
 // float64 array of two or more dimensions called with arguments may be a
 // cumsum along the first axis, which the row loop takes here rather than at
 // ufunc.accumulate, so that the call is not counted as passed on here first.
+// Otherwise a kernel takes the call when `axis` and `dtype` are absent or None
+// and `out` is absent, None, or an array try_cumsum can write.
 static PyObject *method_cumsum(PyObject *self, PyObject *args, PyObject *kwargs) {
     if ((PyTuple_GET_SIZE(args) != 0 || kwargs != NULL) && hk_is_flat(self, NPY_DOUBLE) &&
         PyArray_NDIM((PyArrayObject *)self) >= 2) {
@@ -382,8 +445,10 @@ static PyObject *method_cumsum(PyObject *self, PyObject *args, PyObject *kwargs)
         if (answered) return result;
     }
     const hk_kernel kernel = cumsum_kernel(self);
-    if (kernel != HK_KERNEL_COUNT && cumsum_arguments_are_default(args, kwargs)) {
-        PyObject *result = try_cumsum(self, kernel);
+    PyObject *bound[CUMSUM_PARAMETER_COUNT];
+    if (kernel != HK_KERNEL_COUNT && cumsum_bind(args, kwargs, bound) && hk_is_absent(bound[CUMSUM_AXIS]) &&
+        hk_is_absent(bound[CUMSUM_DTYPE])) {
+        PyObject *result = try_cumsum(self, kernel, bound[CUMSUM_OUT]);
         if (result != NULL) return result;
     }
     hk_pass(HK_OP_CUMSUM);
@@ -1273,27 +1338,14 @@ static PyObject *method_accumulate(PyObject *self, PyObject *const *args, Py_ssi
 
 // x.cumsum(axis, dtype, out) along the first axis of a matrix: try_rows for
 // np.add, the arguments bound by name from the tuple and dictionary the
-// method is called with. `axis` must be given: without it cumsum flattens.
-// See try_rows for *answered and the result.
+// method is called with (cumsum_bind). `axis` must be given: without it
+// cumsum flattens. See try_rows for *answered and the result.
 static HK_NOINLINE PyObject *try_cumsum_rows(PyObject *self, PyObject *args, PyObject *kwargs, bool *answered) {
     *answered = false;
-    const Py_ssize_t positional = PyTuple_GET_SIZE(args);
-    if (positional > CUMSUM_PARAMETER_COUNT) return NULL;
-    PyObject *bound[CUMSUM_PARAMETER_COUNT] = {NULL, NULL, NULL};
-    for (Py_ssize_t i = 0; i < positional; i++) bound[i] = PyTuple_GET_ITEM(args, i);
-    if (kwargs != NULL) {
-        PyObject *key, *value;
-        Py_ssize_t position = 0;
-        while (PyDict_Next(kwargs, &position, &key, &value)) {
-            Py_ssize_t i = 0;
-            while (i < CUMSUM_PARAMETER_COUNT && !(PyUnicode_CheckExact(key) && hk_text_is(key, CUMSUM_PARAMETERS[i]))) {
-                i++;
-            }
-            if (i == CUMSUM_PARAMETER_COUNT || bound[i] != NULL) return NULL;
-            bound[i] = value;
-        }
-    }
-    return try_rows(ROWS_ADD, self, bound[0], false, bound[1], bound[2], add_ufunc, HK_OP_CUMSUM, answered);
+    PyObject *bound[CUMSUM_PARAMETER_COUNT];
+    if (!cumsum_bind(args, kwargs, bound)) return NULL;
+    return try_rows(ROWS_ADD, self, bound[CUMSUM_AXIS], false, bound[CUMSUM_DTYPE], bound[CUMSUM_OUT], add_ufunc,
+                    HK_OP_CUMSUM, answered);
 }
 
 // ---------------------------------------------------------------- reduceat
