@@ -10,7 +10,7 @@
    the program's sizes against what fusing each would leave.
 5. `after_product`: in-place statements the binding's loops take, alone, in
    the cache and after a threaded `x @ w`, on plain NumPy and with hotkernels
-   installed: the other element types and operations of issues 202 and 203.
+   installed: float32 (issue 203), and multiply and divide (issue 202).
 
 Every timing alternates the ways it compares, round by round, so that a change
 in the machine's load falls on all of them.
@@ -392,6 +392,9 @@ class InPlace:
     batch: int
     # Runs the statement on (w, b), b an array of w's shape.
     call: Callable[[np.ndarray, np.ndarray], object]
+    # True when b multiplies or divides w: its values are then near one,
+    # not near zero, so that w stays the same size however often it runs.
+    scales: bool = False
 
 
 @dataclass(frozen=True)
@@ -407,16 +410,47 @@ class AfterProductResult:
     installed: float
 
 
+# Weight decay's factor, and a divisor, of the statements with a number for
+# their second operand. Repeated as often as `after_product` runs them they
+# keep w far from overflow and from subnormal numbers.
+DECAY, DIVISOR = 0.9, 1.1
+
+
+def _decay(w: np.ndarray, b: np.ndarray) -> None:
+    """Run `w *= 0.9`; b is not used."""
+    w *= DECAY
+
+
+def _divide_by_number(w: np.ndarray, b: np.ndarray) -> None:
+    """Run `w /= 1.1`; b is not used."""
+    w /= DIVISOR
+
+
+def _multiply_out(w: np.ndarray, b: np.ndarray) -> None:
+    """Run `np.multiply(w, b, out=w)`."""
+    np.multiply(w, b, out=w)
+
+
+def _divide_out(w: np.ndarray, b: np.ndarray) -> None:
+    """Run `np.divide(w, b, out=w)`."""
+    np.divide(w, b, out=w)
+
+
 # The statements `after_product` times: float64 as the gradient step of
 # mlp_train has it, and float32 at the same shape, where Accelerate does not
 # thread the product, at a wider one, where it does, and at a small one with
-# a batch large enough for it to.
+# a batch large enough for it to; then float64 multiplies and divides in place
+# at mlp_train's shape, by a number and by an array.
 AFTER_PRODUCT: tuple[InPlace, ...] = (
     InPlace("w -= b", np.float64, (INPUTS, HIDDEN), READER_BATCH, operator.isub),
     InPlace("w -= b", np.float32, (INPUTS, HIDDEN), READER_BATCH, operator.isub),
     InPlace("w -= b", np.float32, (INPUTS, 4 * HIDDEN), READER_BATCH, operator.isub),
     InPlace("w += b", np.float32, (INPUTS, 4 * HIDDEN), READER_BATCH, operator.iadd),
     InPlace("w -= b", np.float32, (256, 256), 2048, operator.isub),
+    InPlace(f"w *= {DECAY}", np.float64, (INPUTS, HIDDEN), READER_BATCH, _decay, scales=True),
+    InPlace("np.multiply(w, b, out=w)", np.float64, (INPUTS, HIDDEN), READER_BATCH, _multiply_out, scales=True),
+    InPlace(f"w /= {DIVISOR}", np.float64, (INPUTS, HIDDEN), READER_BATCH, _divide_by_number, scales=True),
+    InPlace("np.divide(w, b, out=w)", np.float64, (INPUTS, HIDDEN), READER_BATCH, _divide_out, scales=True),
 )
 
 
@@ -458,7 +492,7 @@ def after_product(statements: tuple[InPlace, ...] = AFTER_PRODUCT) -> list[After
     for statement in statements:
         rng = np.random.default_rng(SEED)
         w = rng.standard_normal(statement.shape).astype(statement.dtype)
-        b = (rng.standard_normal(statement.shape) * SMALL).astype(statement.dtype)
+        b = (int(statement.scales) + rng.standard_normal(statement.shape) * SMALL).astype(statement.dtype)
         x = rng.standard_normal((statement.batch, statement.shape[0])).astype(statement.dtype)
         for reader, before in (("nothing", lambda: None), ("x @ w", lambda: x @ w)):
             times = _blocks(lambda: statement.call(w, b), before)

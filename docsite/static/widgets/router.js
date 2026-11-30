@@ -24,7 +24,7 @@ const LANE_MAX_N = 16384;
 const SHORT_LOOP_MAX_N = 4096;
 // Fewest elements the stable argsort kernels take (ARGSORT_MIN_N in hook_method.c).
 const ARGSORT_MIN_N = 256;
-// Fewest elements the in-place add and subtract loops take, and their size,
+// Fewest elements the in-place loops take, and their size,
 // by element type (INPLACE_MIN_N_F64 and INPLACE_MIN_N_F32 in hook_loop.c).
 const INPLACE_MIN_N = { float64: 131072, float32: 65536 };
 const INPLACE_MIN_TEXT = { float64: "1 MB", float32: "256 KB" };
@@ -461,6 +461,27 @@ const STATEMENTS = [
           check(`w, b and the output step by ${INPLACE_BYTES[c.type.label]} bytes: contiguous`, c.layoutOk),
           check("the output is w itself, the first input", true),
           check(`at least ${INPLACE_MIN_N[c.type.label].toLocaleString("en-US")} elements (${INPLACE_MIN_TEXT[c.type.label]})`, c.n >= INPLACE_MIN_N[c.type.label]),
+          check("an Apple Silicon machine: on x86-64 the loop is not built", Boolean(c.extra.arm)),
+        ],
+        serve: (c) => builtin(c.type.inplace, "prefetching the output for a store") },
+    ],
+  },
+  { // hook_ufunc.c call_lane; below it hook_loop.c, the in-place multiply loop with a number, ARM64 only.
+    family: ELEM, code: "w *= 0.9", array: "w", detour: "3 to 4 ns",
+    types: [T("float64", LANE, { inplace: "multiply_inplace_f64" }), T("float32", LANE), OTHER],
+    typeText: "NumPy's loop needs no conversion of w: float64 and float32 multiply by a Python float as they are",
+    extra: { label: "Machine", options: [{ label: "Apple Silicon", ok: true, arm: true }, { label: "x86-64", ok: true }] },
+    path: [
+      { hook: "ufunc", checks: (c) => common(c, { layout: "w is contiguous (any shape)",
+        size: { text: `at most ${LANE_MAX_N.toLocaleString("en-US")} elements: above that NumPy's call path is under 5% of the call`, ok: (n) => n <= LANE_MAX_N },
+        given: ["the number is a Python float or int, or a NumPy number of w's type, and converts to w's type exactly", "the output is w itself, the first input"] }) },
+      { hook: "loop", note: LOOP_NOTE, applies: (c) => Boolean(c.type.inplace),
+        via: "The lane passes the call on. NumPy runs its multiply ufunc, which calls its loop for float64 with the number as an operand that steps by zero bytes.",
+        checks: (c) => [
+          check("w and the output step by 8 bytes: contiguous", c.layoutOk),
+          check("the output is w itself, the first input", true),
+          check("the number steps by zero bytes and is not inside w", true),
+          check(`at least ${INPLACE_MIN_N.float64.toLocaleString("en-US")} elements (1 MB)`, c.n >= INPLACE_MIN_N.float64),
           check("an Apple Silicon machine: on x86-64 the loop is not built", Boolean(c.extra.arm)),
         ],
         serve: (c) => builtin(c.type.inplace, "prefetching the output for a store") },

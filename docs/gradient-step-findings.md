@@ -18,6 +18,7 @@ takes 0.45 to 0.53 ms a step inside the training loop against 0.08 ms timed alon
 - **A caching allocator gains nothing.** macOS already hands the 1.6 MB temporary back without page faults; a cache installed through NumPy's allocator interface (NEP 49) made both applications neither faster nor slower.
 - **No hook can fuse the statement.** CPython gives an extension no way to see the operand the result of `lr * g` is about to be subtracted from, and a lazy result is unsound for a real `ndarray`. When the subtraction runs, the multiply is done and its temporary is about to be freed: there is nothing left to save ([below](#can-a-hook-fuse-the-statement)).
 - **float32 meets the same cost, once Accelerate threads the product.** It multiplies a float32 matrix of 784 × 256 by a batch of 128 on one thread, so there is nothing to remove at `mlp_train`'s size; at 784 × 1,024 it threads, and `w -= b` takes 1.43 ms on NumPy against 124 µs with the loop. The loops take float32 too, from 65,536 elements ([below](#float32)).
+- **So does any other read and write of the matrix.** `w *= 0.9` after the product takes 446 µs on NumPy and 45 µs with a loop of the same kind, `np.multiply(w, b, out=w)` 725 µs and 56 µs, and so for division. The loops take float64 multiplies and divides in place too, by an array or by a number ([below](#multiply-and-divide)).
 - **The accumulations of `min_char_rnn` are a different case.** Its arrays are small enough that Accelerate stays on one thread, so the prefetching loop changes nothing there. Fusing `dW += np.dot(a, b.T)` would save half of each such statement, up to about 80 ms of a 289 ms run, and is not reachable from a hook for the same reason; `mem += dparam * dparam` would save 0.2 ms.
 
 ## Where the time goes
@@ -184,7 +185,7 @@ The loop is not installed on x86-64. The effect it removes was found on the Appl
 
 ### What is not proposed
 
-- **Other in-place ufuncs.** `w *= 0.9` or `probs /= s` on an array a threaded product has just read would pay the same cost. The two operations of the gradient step are taken first; the rest wait for a program that needs them ([issue 202](https://github.com/sofeikov/hotkernels/issues/202)).
+- **Other in-place ufuncs.** `w *= 0.9` or `probs /= s` on an array a threaded product has just read would pay the same cost. The two operations of the gradient step are taken first; the rest wait for a program that needs them ([issue 202](https://github.com/sofeikov/hotkernels/issues/202)). Measured afterwards and taken for multiply and divide: see [Multiply and divide](#multiply-and-divide).
 - **`float32`.** No application in the study trains in `float32` ([issue 203](https://github.com/sofeikov/hotkernels/issues/203)). Measured afterwards and taken: see [float32](#float32).
 - **Setting Accelerate's threads.** See above.
 
@@ -249,6 +250,50 @@ Before the loops were built, the study's loop rewritten for float32 (32 elements
 Up to 16,384 elements the ufunc lane serves the call with NumPy's own loop before it reaches this one. So the float32 loops take 65,536 elements (256 KB) or more, and smaller arrays go to NumPy's loop. `uv run delivery time --only inplace`, at a load average of 51: at 1,048,576 elements 1.04x for `w -= b` and 1.05x for `w += b` on float32, and `a + b` on float32, which passes the hook to NumPy, within 0.1%.
 
 **float64 below its minimum.** The same large batch threads a float64 product by 256 × 256 too, under the float64 loops' minimum of 131,072: after it, `w -= b` took 62.5 µs on NumPy against 31.7 µs with the study's loop, called through `ctypes`, at a load average of 55. The float64 minimum is left as it was built; lowering it would trade a loss of 1% to 2% on arrays in the cache at those sizes for a gain after a product with a batch of thousands of rows.
+
+## Multiply and divide
+
+[Issue 202](https://github.com/sofeikov/hotkernels/issues/202) asked whether `w *= 0.9` (weight decay), `np.multiply(w, m, out=w)` and `probs /= s` pay the cost of `w -= b` after a threaded float64 product. They do, and the loops now take float64 `multiply` and `divide` in place, with an array or a number for the second operand.
+
+**Before the loops were built.** The study's loop, rewritten for each operation and for a number as the second operand and called through `ctypes`, against NumPy's loop, `w` 784 × 256 float64, `x` 128 rows, median of 40 calls, at a load average of about 42:
+
+| Statement | Before each call | NumPy | Loop | Prefetch |
+|---|---|---|---|---|
+| `w *= 0.999` | nothing | 31.3 µs | 32.4 µs | 32.9 µs |
+| `w *= 0.999` | `x @ w` | 774 µs | 772 µs | 52.2 µs |
+| `np.multiply(w, m, out=w)` | nothing | 51.6 µs | 50.7 µs | 51.5 µs |
+| `np.multiply(w, m, out=w)` | `x @ w` | 716 µs | 115 µs | 72.9 µs |
+| `w /= 1.001` | nothing | 35.9 µs | 37.9 µs | 36.8 µs |
+| `w /= 1.001` | `x @ w` | 770 µs | 772 µs | 53.3 µs |
+| `np.divide(w, m, out=w)` | nothing | 53.7 µs | 50.7 µs | 51.9 µs |
+| `np.divide(w, m, out=w)` | `x @ w` | 671 µs | 115 µs | 72.3 µs |
+
+With a 256 × 256 matrix and a batch of 128 nothing changed, as for subtraction. With a number for the second operand the loop without a prefetch is as slow as NumPy's: it reads only `w`, and each line still costs two fetches.
+
+**After.** `uv run --group apps delivery gradient-step --only after_product`, at a load average of 4.9 at the start, median of 120 calls each:
+
+| Statement | Before each call | NumPy | Installed | Faster by |
+|---|---|---|---|---|
+| `w *= 0.9` | nothing | 30.2 µs | 30.0 µs | 1.01x |
+| `w *= 0.9` | `x @ w` | 446 µs | 44.9 µs | 9.93x |
+| `np.multiply(w, b, out=w)` | nothing | 49.0 µs | 47.9 µs | 1.02x |
+| `np.multiply(w, b, out=w)` | `x @ w` | 725 µs | 55.6 µs | 13.03x |
+| `w /= 1.1` | nothing | 34.1 µs | 33.4 µs | 1.02x |
+| `w /= 1.1` | `x @ w` | 446 µs | 46.0 µs | 9.68x |
+| `np.divide(w, b, out=w)` | nothing | 51.7 µs | 48.6 µs | 1.06x |
+| `np.divide(w, b, out=w)` | `x @ w` | 724 µs | 55.9 µs | 12.96x |
+
+**A program that does it.** None of the study's applications multiplies or divides in place an array a threaded product has read. `mlp_train`'s `probs /= probs.sum(axis=1, keepdims=True)` and `dscores /= n` are on 128 × 10 arrays that this core has just written; `sklearn_metrics` and `particle_filter` divide small arrays. The common case is decoupled weight decay, `w *= 1 - lr * wd` before `w -= lr * g`. `mlp_train`'s loop with that line added for every parameter (`wd` 1e-4), written outside the study's code, three trainings each way alternating, best, at a load average of about 4: 263.6 ms on plain NumPy and 145.5 ms installed, the decay of `w1` 714 µs and 43 µs a step, the trained weights identical. On plain NumPy the decay pays the cost and the subtraction after it does not, since the decay has already taken each line for this core.
+
+`probs /= s`, with `s` a column of row sums, reaches the loop once per row with a second operand that steps by zero; the loop takes such a row when it has 131,072 elements or more, so a softmax over ten classes stays with NumPy.
+
+**A number for the second operand.** The loop with a number reads only `w`. With the prefetch for a store into the first-level cache that the other loops use, it was 0.97x to 0.98x of NumPy on arrays in the cache from 32,768 to 262,144 elements, multiplying or dividing, at a load average of about 6; without any prefetch it was level (1.00x to 1.01x), and so it is with a prefetch for a store into the second-level cache (`prfm pstl2keep`): 1.00x to 1.05x, five blocks alternating. After the product the second-level prefetch was as good: 45.4 µs and 53.4 µs for `w *= 0.999` and `w /= 1.001`, against 50.3 µs and 50.0 µs with the first-level one. The loops with a number use it; the loops with two arrays keep the first-level prefetch, with which they were level with NumPy in the cache (0.99x to 1.03x from 65,536 elements).
+
+**The minimum size** is float64's, 131,072 elements: on arrays in the cache the multiply and divide loops were 0.99x to 1.01x of NumPy at 65,536 elements and 1.00x to 1.03x at 131,072. `uv run delivery time --only inplace`, at a load average of 2.6, at 1,048,576 elements: `w *= 0.999` 1.02x, `np.multiply(w, b, out=w)` 1.01x, `w /= 1.001` 1.11x, `np.divide(w, b, out=w)` 1.02x; `a * b` and `a / b`, which pass the hook to NumPy, within 0.1%.
+
+**Exact, with one correction.** `delivery check` found the first build wrong on one case: `w *= nan` on a `w` holding NaNs with payloads, in the elements after the last whole line. Those elements were computed in C, `w[i] * s`, and clang, which takes a multiply to be commutative, put `s` first in the vector loop it made of them; `fmul` returns its first operand's NaN, so they held `s`'s NaN where NumPy's hold `w`'s. Forbidding that vector loop made clang swap the operands of the scalar instruction instead. Those elements now go through one instruction written in inline assembly with its operands in NumPy's order, in every in-place loop: an add or a subtract had the same exposure, though no case had caught it.
+
+**Not taken.** Multiplying and dividing float32 in place, which no program at hand does after a threaded float32 product, and adding or subtracting a number, `w -= 0.5`, which NumPy keeps.
 
 ## Running it
 

@@ -605,6 +605,32 @@ def _subtract_scalar(w: np.ndarray) -> None:
     w -= HI
 
 
+def _floats_and_near_one(n: int) -> tuple:
+    """Build float64 values and as many factors within a millionth of one, so that `w *= b` keeps w's size."""
+    rng = _rng(n)
+    return rng.standard_normal(n), 1 + rng.standard_normal(n) * NEAR_ONE
+
+
+def _decay(w: np.ndarray) -> None:
+    """Run `w *= 0.999`, weight decay, whose scalar steps by zero."""
+    w *= DECAY
+
+
+def _divide_by_number(w: np.ndarray) -> None:
+    """Run `w /= 1.001`."""
+    w /= DIVISOR
+
+
+def _multiply_out(w: np.ndarray, b: np.ndarray) -> None:
+    """Run `np.multiply(w, b, out=w)`."""
+    np.multiply(w, b, out=w)
+
+
+def _divide_out(w: np.ndarray, b: np.ndarray) -> None:
+    """Run `np.divide(w, b, out=w)`."""
+    np.divide(w, b, out=w)
+
+
 # The loops of the binding that take float64 and float32 adds and subtracts
 # in place, where they are built: ARM64 only. Elsewhere the statements are
 # timed as calls left to NumPy, and so they are below the fewest elements the
@@ -615,6 +641,13 @@ SUBTRACT_IN_PLACE_F64 = "subtract_inplace_f64" if ON_ARM64 else None
 ADD_IN_PLACE_F64 = "add_inplace_f64" if ON_ARM64 else None
 SUBTRACT_IN_PLACE_F32 = "subtract_inplace_f32" if ON_ARM64 else None
 ADD_IN_PLACE_F32 = "add_inplace_f32" if ON_ARM64 else None
+MULTIPLY_IN_PLACE_F64 = "multiply_inplace_f64" if ON_ARM64 else None
+DIVIDE_IN_PLACE_F64 = "divide_inplace_f64" if ON_ARM64 else None
+# The factor and the divisor of the in-place multiply and divide by a number,
+# and how far from one the factors of the multiply by an array are: close
+# enough to one that the values stay the same size however often a statement
+# runs, and never become subnormal, which would time something else.
+DECAY, DIVISOR, NEAR_ONE = 0.999, 1.001, 1e-6
 
 
 def _set_element(x: np.ndarray) -> None:
@@ -655,6 +688,14 @@ TAKEN: tuple[Timed, ...] = (
     Timed("inplace", "w -= b", "float32", _two_float32s, _subtract_in_place, SUBTRACT_IN_PLACE_F32,
           min_n=INPLACE_MIN_N_F32),
     Timed("inplace", "w += b", "float32", _two_float32s, _add_in_place, ADD_IN_PLACE_F32, min_n=INPLACE_MIN_N_F32),
+    Timed("inplace", "w *= 0.999", "float64", partial(_floats, np.float64), _decay, MULTIPLY_IN_PLACE_F64,
+          min_n=INPLACE_MIN_N_F64),
+    Timed("inplace", "np.multiply(w, b, out=w)", "float64", _floats_and_near_one, _multiply_out,
+          MULTIPLY_IN_PLACE_F64, min_n=INPLACE_MIN_N_F64),
+    Timed("inplace", "w /= 1.001", "float64", partial(_floats, np.float64), _divide_by_number, DIVIDE_IN_PLACE_F64,
+          min_n=INPLACE_MIN_N_F64),
+    Timed("inplace", "np.divide(w, b, out=w)", "float64", _floats_and_near_one, _divide_out, DIVIDE_IN_PLACE_F64,
+          min_n=INPLACE_MIN_N_F64),
     Timed("median", "np.median(x)", "float64", partial(_floats, np.float64), np.median, "median_f64"),
     Timed("compress", "x[mask]", "float32, half selected", partial(_masked, np.float32, HALF), lambda x, m: x[m], "compress_f32"),
     Timed("compress", "x[mask]", "float64, half selected", partial(_masked, np.float64, HALF), lambda x, m: x[m], "compress_f64"),
@@ -803,6 +844,8 @@ LEFT: tuple[Timed, ...] = (
     Timed("inplace", "a + b", "float64", _two_floats, np.add, None),
     Timed("inplace", "w -= 0.5", "float64", partial(_floats, np.float64), _subtract_scalar, None),
     Timed("inplace", "a + b", "float32", _two_float32s, np.add, None),
+    Timed("inplace", "a * b", "float64", _two_floats, np.multiply, None),
+    Timed("inplace", "a / b", "float64", _floats_and_near_one, np.divide, None),
     Timed("astype", "x.astype(np.float64)", "uint8", _bytes, lambda x: x.astype(np.float64), None),
     Timed("sum", "np.sum(x)", "int64", partial(_ints, np.int64), np.sum, None),
     Timed("sum", "np.sum(x[::2])", "float32, strided", partial(_floats, np.float32), lambda x: np.sum(x[::2]), None),
