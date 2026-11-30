@@ -39,7 +39,7 @@ The result is a bool array of NumPy's, bit for bit, so a kernel needs no toleran
 
 Per call, up to the factors above: about 2.3x for a comparison with a scalar on 16 million elements and 3.4x on a million, which is how filters are usually written (`x[x > t]`, `np.where(x < 0.5, ...)`). Across the issue's workload, comparisons were 2.1% of the time on x86-64, and the issue gives no ARM64 profile of it.
 
-The follow-up is a kernel issue for the float64 comparisons on ARM64, with a spec whose oracle is NumPy's bool array.
+The follow-up is [issue 360](https://github.com/sofeikov/hotkernels/issues/360): a kernel for the float64 comparisons on ARM64, with a spec whose oracle is NumPy's bool array.
 
 ## The other loops
 
