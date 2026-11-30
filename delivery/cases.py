@@ -2917,11 +2917,13 @@ def _sum_rows_kernel(dtype: str, cols: int) -> str | None:
 
 
 def _sum_rows_expect(dtype: str, cols: int, maker: Callable[[], np.ndarray]) -> str | None:
-    """Say whether the binding's loop takes a sum along short rows: when NumPy's additions raise no flag it reports.
+    """Say whether the binding's loop takes a sum along short rows: when no sum is NaN and NumPy's additions raise no flag it reports.
 
     An overflow, infinities of both signs and a signalling NaN raise a flag
     NumPy turns into a warning, and the binding passes such a call on so that
-    the warning and the NaN are NumPy's.
+    the warning and the NaN are NumPy's. A call with any NaN sum is passed on
+    too: which NaN an addition of two gives depends on the order of its
+    operands, which the binding's C does not fix.
 
     Args:
         dtype: "f64" or "f32".
@@ -2936,10 +2938,10 @@ def _sum_rows_expect(dtype: str, cols: int, maker: Callable[[], np.ndarray]) -> 
         return None
     with np.errstate(all="raise"):
         try:
-            np.add.reduce(maker(), axis=-1)
+            sums = np.add.reduce(maker(), axis=-1)
         except FloatingPointError:
             return None
-    return kernel
+    return None if np.isnan(sums).any() else kernel
 
 
 def _sum_rows_mixed(dtype: str, rows: int, cols: int) -> np.ndarray:

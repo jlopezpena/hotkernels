@@ -472,20 +472,27 @@ PyObject *hk_try_sum(PyObject *array) {
 // unrolls the row and may run several rows at once in vector lanes, which
 // keeps every row's additions in their order. -0.0 + x is x, but for a
 // signalling NaN, which both this loop and NumPy's raise the invalid flag
-// for. The +0.0 is kept: it changes a sum of -0.0.
+// for. The +0.0 is kept: it changes a sum of -0.0. `nan` is set when a row's
+// sum is NaN (see SUM_ROWS_LOOP).
 #define SUM_ROWS_FIXED(c_type, COLS)                    \
     for (size_t r = 0; r < rows; r++) {                  \
         const c_type *x = m + r * (COLS);                \
         c_type total = (c_type)-0.0;                     \
         for (size_t j = 0; j < (COLS); j++) total += x[j]; \
         out[r] = (c_type)0.0 + total;                    \
+        nan |= out[r] != out[r];                         \
     }
 
 // The binding's loop: out[r] = NumPy's sum of row r of the `rows` rows of
 // `cols` elements at `m`, for 1 <= cols <= SUM_ROWS_MAX_COLS. It reads each
-// element once and touches no Python object.
+// element once and touches no Python object. Returns true when a sum is NaN.
+// Which NaN an addition of two NaNs gives depends on the order of its
+// operands, which the C does not fix (the compiler may swap them, and x86-64
+// keeps the first operand's NaN where it swapped them), so such a call is
+// NumPy's: a row with two NaNs of different bits must give NumPy's one.
 #define SUM_ROWS_LOOP(name, c_type)                                                                \
-    static HK_TARGET_KERNEL_LEVEL void name(const c_type *m, size_t rows, size_t cols, c_type *out) { \
+    static HK_TARGET_KERNEL_LEVEL bool name(const c_type *m, size_t rows, size_t cols, c_type *out) { \
+        bool nan = false;                                                                          \
         switch (cols) {                                                                            \
             case 1: SUM_ROWS_FIXED(c_type, 1) break;                                               \
             case 2: SUM_ROWS_FIXED(c_type, 2) break;                                               \
@@ -495,6 +502,7 @@ PyObject *hk_try_sum(PyObject *array) {
             case 6: SUM_ROWS_FIXED(c_type, 6) break;                                               \
             default: SUM_ROWS_FIXED(c_type, 7) break;                                              \
         }                                                                                          \
+        return nan;                                                                                \
     }
 
 SUM_ROWS_LOOP(sum_rows_f64, double)
@@ -535,16 +543,17 @@ PyObject *hk_try_sum_rows(PyObject *array, PyObject *axis) {
     // signs, a signalling NaN. A call whose additions set one is NumPy's, so
     // that the warning and the NaN's bits are its own.
     hk_clear_reported_float_flags();
+    bool nan;
     {
         HK_BEGIN_NOGIL(n)
         if (type_num == NPY_DOUBLE) {
-            sum_rows_f64(PyArray_DATA(a), (size_t)(n / cols), (size_t)cols, PyArray_DATA((PyArrayObject *)result));
+            nan = sum_rows_f64(PyArray_DATA(a), (size_t)(n / cols), (size_t)cols, PyArray_DATA((PyArrayObject *)result));
         } else {
-            sum_rows_f32(PyArray_DATA(a), (size_t)(n / cols), (size_t)cols, PyArray_DATA((PyArrayObject *)result));
+            nan = sum_rows_f32(PyArray_DATA(a), (size_t)(n / cols), (size_t)cols, PyArray_DATA((PyArrayObject *)result));
         }
         HK_END_NOGIL
     }
-    if (hk_float_flags_reported()) {
+    if (nan || hk_float_flags_reported()) {
         hk_clear_reported_float_flags();
         Py_DECREF(result);
         return NULL;
