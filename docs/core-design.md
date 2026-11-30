@@ -1,6 +1,6 @@
 # hotkernels: proof-of-concept design
 
-This is a proposal for review. Nothing here is implemented yet.
+This was a proposal for review, written before anything was implemented. The **Status** lines record what each phase produced at the time; the counts in them are of their time, and the [README](../README.md) has the present ones.
 
 It covers the proof of concept only: a trustworthy judge, a survey of where NumPy is slow, and the surveyed kernels delivered end to end. Everything beyond that is listed under [Later](#later) without a plan.
 
@@ -163,7 +163,7 @@ Take the shortlisted kernels to `install()`, in the order given in [survey-desig
 - An unmodified script runs faster after adding the one line, with output that meets each kernel's correctness mode, and `report()` shows the kernels being hit.
 - The overhead of a patched call that falls back is measured and negligible.
 
-**Status:** the kernels have had a first pass, recorded in [kernel-findings.md](kernel-findings.md): 22 of the 23 have assembly that beats naive C and one ships as C. The binding and `install()` are built as [delivery-design.md](delivery-design.md) describes: 21 of the 23 kernels are installed, and that document holds the result against this exit criterion. The two search kernels are not bound until they take a second size. Kernels added since from a second shortlist are recorded in [second-shortlist-design.md](second-shortlist-design.md).
+**Status:** the kernels had a first pass, recorded in [kernel-findings.md](kernel-findings.md): 22 of its 23 kernels had assembly that beat naive C and one shipped as C. The binding and `install()` were built as [delivery-design.md](delivery-design.md) describes, with 21 of those 23 kernels installed, and that document holds the result against this exit criterion. The two search kernels were bound later, once they took a second size. Kernels added since from a second shortlist are recorded in [second-shortlist-design.md](second-shortlist-design.md).
 
 ## Non-goals
 

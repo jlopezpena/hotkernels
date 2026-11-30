@@ -1,6 +1,6 @@
 # Delivery: the binding and `install()`
 
-This began as a proposal and is now implemented: the package is in [`hotkernels/`](../hotkernels) and its tests in [`delivery/`](../delivery). Where the building departed from the proposal, [What changed in the building](#what-changed-in-the-building) says so, and [Status](#status) holds the result against the exit criterion. The rest of the text stands as proposed.
+This began as a proposal and is now implemented: the package is in [`hotkernels/`](../hotkernels) and its tests in [`delivery/`](../delivery). Where the building departed from the proposal, [What changed in the building](#what-changed-in-the-building) says so, and [Status](#status) holds the result against the exit criterion. The rest of the text stands as proposed, and its kernel counts (22 or 23 kernels, 21 of 23 installed) are those of the time; the [README](../README.md) has the present ones.
 
 It details the second half of phase 3 of [core-design.md](core-design.md). The first half produced 22 kernels that the judge finds correct and faster than NumPy ([kernel-findings.md](kernel-findings.md)). None of them can be called from Python. This document proposes how they reach unmodified NumPy code: the binding, `install()`, `report()`, and how all of it is tested.
 
@@ -112,18 +112,21 @@ Rules:
 `print(hotkernels.report())` after running a script, as an illustration of the layout:
 
 ```
-hotkernels: installed, 21 of 23 kernels (ARM64, NumPy 2.5.5)
+hotkernels 0.4.0: installed, 47 of 49 kernels (NumPy 2.5.5)
 
-NumPy call          Elements   Kernel       Result   Kernel calls   Left to NumPy
-np.argmax           float32    assembly     exact          10,412               0
-np.clip             float64    assembly     exact           2,000              17
-x[mask]             float64    assembly     exact             640           1,203
-x.astype(float32)   uint8      C            exact              12               0
-np.cumsum           float64    assembly     within tolerance: not installed, needs install(inexact=True)
+NumPy call         Elements Kernel    Result            Kernel calls  Left to NumPy
+np.argmax          float32  assembly  exact                   10,412              0
+np.argmax          float64  assembly  exact                        0
+np.clip            float32  assembly  exact                        0             17
+np.clip            float64  assembly  exact                    2,000
+x[mask]            float32  assembly  exact                        0          1,203
+x[mask]            float64  assembly  exact                      640
+np.cumsum          float64  assembly  within tolerance not installed: needs install(inexact=True)
+x.astype(float32)  uint8    C         exact                       12              0
 ...
 ```
 
-"Left to NumPy" counts calls that reached a hook and did not meet the kernel's conditions. It is how a user finds out that their arrays are strided, or of another type, and that nothing was gained.
+"Left to NumPy" counts calls that reached a hook and did not meet the kernel's conditions. It is counted per NumPy call and shown on that call's first row. It is how a user finds out that their arrays are strided, or of another type, and that nothing was gained. [start.md](../docsite/pages/start.md) ("See what it did") has the full sample and what each row means.
 
 ## What was verified
 
@@ -381,7 +384,7 @@ This was open decision 5. The recommendation was to rely on the self-test at ins
 
 | NumPy | Self-test at install | `delivery check` |
 |---|---|---|
-| 2.0.2 | Every hook kept, 21 of 23 kernels installed | 2,462 of 77,481 calls differ: 708 `np.clip`, 1,754 `np.count_nonzero` |
+| 2.0.2 | Every hook kept, 21 of 23 kernels installed (all there were then) | 2,462 of 77,481 calls differ: 708 `np.clip`, 1,754 `np.count_nonzero` |
 | 2.1.0, 2.2.0 | The same | 1,754 differ, all `np.count_nonzero` |
 | 2.3.0 | The same | Pass, also on CPython 3.13.5 |
 | 2.5.5, the newest | The same | Pass, also on CPython 3.14.6 |
