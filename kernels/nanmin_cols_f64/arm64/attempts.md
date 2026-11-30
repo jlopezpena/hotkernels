@@ -92,3 +92,10 @@ The naive C carries 32 columns at once, a row at a time, which keeps bottleneck'
 - **check:** pass; a check of my own against bottleneck on matrices of 37, 64, 100, 5,000 and 3 columns larger than 16 MB, with NaN, zeros of both signs and a signalling NaN: no difference.
 - **compare:** significantly faster, 1.009x [1.006 – 1.012], load average 22 to 25: 1.05x to 1.08x from 4,194,304 elements in the C-ordered tables, the rest unchanged.
 - **Kept:** yes
+
+## 13. The fast pass starts from row 0, not from +inf
+
+- **Idea:** load the first row into the accumulators of the first tile and start the loop at row 1: no `dup` and moves, one row less of `fminnm`. A NaN in row 0 acts as +inf would, since `fminnm` of a quiet NaN and a number is the number; a column of nothing but NaN now ends at NaN instead of +inf, and the exact pass redoes it either way. The exact pass still starts from +inf.
+- **check:** pass; the fuzz of attempt 4 with another seed: no difference.
+- **compare:** significantly faster, 1.004x [1.003 – 1.005], load average 23 to 25: 1.09x and 1.05x at 256 elements (six and four rows), the rest unchanged.
+- **Kept:** yes

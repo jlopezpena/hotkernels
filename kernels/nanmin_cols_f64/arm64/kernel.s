@@ -137,7 +137,31 @@
     mov     x14, x10
 .if \e == 0
     cbnz    x8, 1f
+    // First tile: row 0 is the start. A NaN there acts as +inf would, since
+    // `fminnm` of a quiet NaN and a number is the number; a column of nothing
+    // but NaN ends at NaN, which the exact pass redoes.
+.if \v == 1
+    ldr     q16, [x13]
+.else
+    ldp     q16, q17, [x13]
 .endif
+.if \v >= 4
+    ldp     q18, q19, [x13, #32]
+.endif
+.if \v >= 8
+    ldp     q20, q21, [x13, #64]
+    ldp     q22, q23, [x13, #96]
+.endif
+.if \v >= 16
+    ldp     q24, q25, [x13, #128]
+    ldp     q26, q27, [x13, #160]
+    ldp     q28, q29, [x13, #192]
+    ldp     q30, q31, [x13, #224]
+.endif
+    add     x13, x13, x6
+    sub     x14, x14, #1            // the first tile has at least two rows
+    b       2f
+.else
     dup     v16.2d, x9
 .if \v >= 2
     mov     v17.16b, v16.16b
@@ -162,8 +186,8 @@
     mov     v30.16b, v16.16b
     mov     v31.16b, v16.16b
 .endif
+.endif
 .if \e == 0
-    b       2f
 1:
 .if \v == 1
     ldr     q16, [x16]
