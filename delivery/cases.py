@@ -2567,7 +2567,9 @@ def _with_out(make_x: Callable[[], object], make_out: Callable[[object], object]
 
 # `out` arrays for an int64 x of ORDINARY_N elements, by label: each built
 # from x, with whether the int64 kernel takes the call. NumPy raises for
-# several of those it is left.
+# several of those it is left. An `out` without dimensions is not among them:
+# NumPy 2.3 and 2.4 crash on it in their own cumsum (2.5 raises ValueError),
+# and the hook leaves it to NumPy, as it does every `out` of another shape.
 _CUMSUM_I64_OUTS: tuple[tuple[str, Callable[[np.ndarray], object], bool], ...] = (
     ("misaligned", lambda x: _misaligned(np.zeros(len(x), np.int64)), True),
     ("float64", lambda x: np.zeros(len(x), np.float64), False),
@@ -2576,7 +2578,6 @@ _CUMSUM_I64_OUTS: tuple[tuple[str, Callable[[np.ndarray], object], bool], ...] =
     ("one short", lambda x: np.zeros(len(x) - 1, np.int64), False),
     ("one long", lambda x: np.zeros(len(x) + 1, np.int64), False),
     ("column", lambda x: np.zeros((len(x), 1), np.int64), False),
-    ("zero_d", lambda x: np.zeros((), np.int64), False),
     ("strided", lambda x: np.zeros(2 * len(x), np.int64)[::2], False),
     ("reversed", lambda x: np.zeros(len(x), np.int64)[::-1], False),
     ("readonly", lambda x: _readonly(np.zeros(len(x), np.int64)), False),
