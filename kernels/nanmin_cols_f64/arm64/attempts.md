@@ -99,3 +99,10 @@ The naive C carries 32 columns at once, a row at a time, which keeps bottleneck'
 - **check:** pass; the fuzz of attempt 4 with another seed: no difference.
 - **compare:** significantly faster, 1.004x [1.003 – 1.005], load average 23 to 25: 1.09x and 1.05x at 256 elements (six and four rows), the rest unchanged.
 - **Kept:** yes
+
+## 14. Software prefetch eight rows ahead in the fast blocks of 16 and 32 columns
+
+- **Idea:** the second-level-cache sizes run at about 0.1 ns per element against 0.06 in the first-level cache; ask for the row eight rows ahead with `prfm pldl1keep`, one per cache line of the block.
+- **check:** pass
+- **compare:** significantly slower, 0.857x [0.851 – 0.864], load average 12 to 21: 0.73x to 0.95x everywhere, 0.62x C-ordered beyond the caches. The `prfm` take load slots from a loop that is bound by its loads.
+- **Kept:** no
