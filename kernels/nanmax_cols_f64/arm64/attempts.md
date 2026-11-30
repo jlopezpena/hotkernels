@@ -18,3 +18,10 @@ The naive C carries 32 columns at once, a row at a time, which keeps bottleneck'
 - **check:** pass; a fuzz of my own against bottleneck (20,000 matrices of 1 to 79 columns, steps 1, `cols`, `cols + 3` and `2 cols + 1`, zeros of both signs, quiet and signalling NaNs of both signs, infinities): no difference.
 - **compare:** none (first version). `run` at a load average of 7 to 19: 2.77x [2.76 – 2.77] over the naive C, 11.3x over NumPy. Default (37 columns) 3.25x, C-ordered 64 columns 2.31x, rolling windows 2.82x: nanmin's figures.
 - **Kept:** yes
+
+## 3. nanmin_cols_f64's kernel as of its attempt 13, with the comparisons reversed
+
+- **Idea:** everything nanmin kept, in one step: a fast pass of `fmaxnm` from row 0, an exact pass for the blocks whose result is +0.0 (`fmaxnm` takes +0.0 as above -0.0 in either order, where bottleneck keeps the last zero), -inf or NaN, FPSR read for a signalling NaN, tiles of 64 KB up to a 16 MB matrix and of 16 KB with `ldnp` beyond, the exact pass alone under 128 elements, one row as a copy. Made from nanmin's `kernel.s` by a script that swaps the operands of every `fcmge` and `fcmp` against the start value, `fminnm` for `fmaxnm`, `fmax` and `fmaxp` for `fmin` and `fminp` in the checks, -inf for +inf and +0.0 for -0.0.
+- **check:** pass; the fuzz of attempt 2, a check of my own on matrices larger than 16 MB (37, 64, 100, 5,000 and 3 columns, NaN, zeros of both signs, a signalling NaN), and calls with FPSR.IOC set on entry (3,000 matrices: right results, IOC still set after): no difference.
+- **compare:** significantly faster, 1.360x [1.338 – 1.382], load average 19 to 25. Rolling windows 1.48x, default 1.31x, C-ordered 64 columns 1.30x; one row 1.8x to 2.0x.
+- **Kept:** yes
