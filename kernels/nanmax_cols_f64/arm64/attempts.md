@@ -11,3 +11,10 @@ The naive C carries 32 columns at once, a row at a time, which keeps bottleneck'
 - **compare:** n/a (first version)
 - **Kept:** yes
 - **Notes:** from Python at 252 × 4,789 against bottleneck's own call, best of 15, Apple M1 Pro at a load average of 14: see [docs/kernel-findings.md](../../../docs/kernel-findings.md#bottlenecks-nan-aware-reductions).
+
+## 2. First assembly: nanmin_cols_f64's attempt 2 with the comparison reversed
+
+- **Idea:** the kernel of [nanmin's attempt 2](../../nanmin_cols_f64/arm64/attempts.md#2-first-assembly-blocks-of-up-to-32-columns-in-registers-tiles-of-rows-no-found-flag): blocks of up to 32 columns in registers, `fcmge` (v >= extreme) and `bit` per vector, no "found" flag (a column at -inf is read again at the end), tiles of 32 KB. Taken first so that nanmin's fast pass is judged again here, against it.
+- **check:** pass; a fuzz of my own against bottleneck (20,000 matrices of 1 to 79 columns, steps 1, `cols`, `cols + 3` and `2 cols + 1`, zeros of both signs, quiet and signalling NaNs of both signs, infinities): no difference.
+- **compare:** none (first version). `run` at a load average of 7 to 19: 2.77x [2.76 – 2.77] over the naive C, 11.3x over NumPy. Default (37 columns) 3.25x, C-ordered 64 columns 2.31x, rolling windows 2.82x: nanmin's figures.
+- **Kept:** yes
