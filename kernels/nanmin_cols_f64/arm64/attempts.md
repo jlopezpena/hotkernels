@@ -64,3 +64,17 @@ The naive C carries 32 columns at once, a row at a time, which keeps bottleneck'
 - **check:** pass
 - **compare:** significantly faster, 1.003x [1.002 – 1.004] at a load average of 2.5 to 11, and 1.002x [1.002 – 1.003] repeated at 3.9 to 10: 1.02x to 1.03x at 64 elements (one row), the rest unchanged.
 - **Kept:** yes
+
+## 9. The fast pass from 64 elements of matrix
+
+- **Idea:** attempt 4 sends matrices under 256 elements to the exact pass. Is that too many?
+- **check:** pass
+- **compare:** significantly faster, 1.002x [1.002 – 1.003], load average 4.7 to 9.5: the default at 256 elements (6 rows of 37, 222 elements) 1.30x, but one row of 64 columns 0.91x.
+- **Kept:** no: superseded by attempt 10, tried before this was committed.
+
+## 10. The fast pass from 128 elements of matrix
+
+- **Idea:** between attempt 9 and attempt 4: six rows of 37 take the fast pass, one row of 64 the exact one.
+- **check:** pass
+- **compare:** significantly faster, 1.008x [1.006 – 1.010], load average 10: the default at 256 elements 1.31x, the rest unchanged.
+- **Kept:** yes

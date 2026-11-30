@@ -67,7 +67,7 @@
 .set MIN_TILE_ROWS, 8
 // Below this many elements of the matrix the exact pass alone is quicker than
 // the two reads of FPSR the fast pass needs.
-.set FAST_MIN_ELEMENTS, 256
+.set FAST_MIN_ELEMENTS, 128
 // Below this many elements, clearing and setting again an IOC flag the caller
 // left set (a write of FPSR each) costs more than the fast pass saves.
 .set STALE_MIN_ELEMENTS, 4096
