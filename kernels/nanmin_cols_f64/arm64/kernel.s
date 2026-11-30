@@ -7,41 +7,77 @@
 //
 // bottleneck starts each column at +inf and replaces it with each element v,
 // in row order, for which v <= extreme. A NaN never compares; among equal
-// elements the last wins, which decides the sign of a zero. Here each column
-// has an accumulator that starts at +inf and is replaced, row by row, through
-// `fcmge` (extreme >= v) and `bit`: the same test in the same order, so the
-// same bits. bottleneck's "found" flag is not carried: a column that ends at
-// +inf either held a +inf (the answer) or nothing but NaN (the answer is NaN),
-// and only such columns are looked at again, at the end.
+// elements the last wins, which decides the sign of a zero. The kernel makes
+// two passes, the second only when the first's results say so.
+//
+// The fast pass takes each column's `fminnm` from +inf: one instruction per
+// vector of two columns. It ignores a quiet NaN and gives the same value as
+// bottleneck, so the same bits, except where they can differ:
+//   -0.0   `fminnm` takes -0.0 as below +0.0 in either order, where
+//          bottleneck keeps the last zero. A result of +0.0 means no -0.0
+//          was in the column, and is right; -0.0 may be wrong.
+//   +inf   the column held +inf (the answer) or nothing but NaN (NaN).
+//   NaN    a signalling NaN in the column, which `fminnm` makes a quiet NaN.
+// If any result is one of these, the exact pass runs every block of columns
+// that has one again, from +inf over all the rows: `fcmge` (extreme >= v) and
+// `bit`, bottleneck's test in its order, so its bits. Its results are never
+// NaN; a column it leaves at +inf is read again at the end, and given NaN, the
+// positive quiet NaN, if it holds no number.
 //
 // Columns are taken in blocks of 32, 16, 8, 4 or 2 that sit in the vector
 // registers: 16, 8, 4, 2 or 1 accumulators of two columns, v16 up. Whole
 // blocks of 32 first; the columns left over are one block of the smallest
 // size that covers them, placed to end at the last column, so it may overlap
 // columns already done. Doing a column twice over the same rows gives the same
-// bits (the second pass ends on the same last element), so the overlap is
-// harmless. Under 32 columns, when the covering size is wider than the matrix,
-// half of it is placed at the left and the rest covered the same way. One
-// column alone is done in the low lane of v16.
+// bits in either pass, so the overlap is harmless. Under 32 columns, when the
+// covering size is wider than the matrix, half of it is placed at the left
+// and the rest covered the same way. One column alone is done in the low lane
+// of v16.
 //
-// The rows are taken in tiles of about TILE_BYTES, so that a matrix whose
-// blocks are several is read from memory once: for each tile, each block
+// The fast pass takes the rows in tiles of about TILE_BYTES, so that a matrix
+// whose blocks are several is read from memory once: for each tile, each block
 // starts from out (from +inf in the first tile), runs over the tile's rows and
-// is stored back to out. Taking a column's rows in consecutive runs, each
-// starting where the last ended, is the same sequence of tests.
+// is stored back to out. The exact pass takes all the rows as one tile; taking
+// a column's rows in consecutive runs would give the same bits as well.
 //
-// At the end the largest value in out is found; if it is +inf, each column at
-// +inf is read again, and a column with no number is given NaN, the positive
-// quiet NaN.
+// Registers through both passes: x5 rows, x6 bytes from row to row, x7 rows
+// per tile, x8 first row of the tile, x9 +inf's bits, x10 rows in the tile,
+// x11 the tile's first row, x12 columns done in the tile, x15 the block's
+// first column, x4 the pass (0 fast, 1 exact), x2 -0.0's bits from the end of
+// the fast pass.
 
 // Bytes of rows per tile: a quarter of the first-level data cache.
 .set TILE_BYTES, 32768
 // Fewest rows in a tile, for rows wider than TILE_BYTES.
 .set MIN_TILE_ROWS, 8
+// Below this many elements of the matrix the exact pass alone is quicker than
+// the two reads of FPSR the fast pass needs.
+.set FAST_MIN_ELEMENTS, 256
+// Below this many elements, clearing and setting again an IOC flag the caller
+// left set (a write of FPSR each) costs more than the fast pass saves.
+.set STALE_MIN_ELEMENTS, 4096
+// FPSR.IOC, the cumulative invalid-operation flag, is bit 0.
+.set IOC_BIT, 0
+// Every FPCR bit except the rounding mode (bits 22 and 23).
+.set FPCR_NOT_ROUNDING, 0xff3fffff
+// The passes, in x4.
+.set FAST, 0
+.set EXACT_REDO, 1
+.set EXACT_ALL, 2
 
-// Four vectors at x13 + \off compared with accumulators v\a to v\d; each
-// accumulator lane takes the element when the accumulator is >= it.
-.macro QUAD off, a, b, c, d
+// Fast pass: four vectors at x13 + \off into accumulators v\a to v\d.
+.macro FAST4 off, a, b, c, d
+    ldp     q0, q1, [x13, #\off]
+    ldp     q2, q3, [x13, #(\off + 32)]
+    fminnm  v\a\().2d, v\a\().2d, v0.2d
+    fminnm  v\b\().2d, v\b\().2d, v1.2d
+    fminnm  v\c\().2d, v\c\().2d, v2.2d
+    fminnm  v\d\().2d, v\d\().2d, v3.2d
+.endm
+
+// Exact pass: four vectors at x13 + \off compared with accumulators v\a to
+// v\d; each accumulator lane takes the element when the accumulator is >= it.
+.macro EXACT4 off, a, b, c, d
     ldp     q0, q1, [x13, #\off]
     ldp     q2, q3, [x13, #(\off + 32)]
     fcmge   v4.2d, v\a\().2d, v0.2d
@@ -55,13 +91,36 @@
 .endm
 
 // Block of \v accumulators (2 * \v columns) at column x15, over the x10 rows
-// of the tile at x11. Starts from +inf in the first tile (x8 = 0) and from
-// out otherwise; stores to out and goes back to choose the next block.
-.macro BLOCK v
+// at x11, in the fast pass (\e = 0) or the exact one (\e = 1). The fast pass
+// starts from +inf in the first tile (x8 = 0) and from out otherwise. The
+// exact pass first looks for a result it must redo in the block's columns,
+// and skips the block if there is none. Both store to out and go back to
+// choose the next block.
+.macro BLOCK v, e
     add     x16, x1, x15, lsl #3
+.if \e
+    cmp     x4, #EXACT_ALL
+    b.eq    4f
+    mov     x13, x16
+    mov     x14, #(2 * \v)
+    fmov    d1, x9
+3:
+    ldr     d0, [x13], #8
+    fcmp    d0, d1
+    b.hs    4f                      // +inf, or unordered: NaN
+    fmov    x17, d0
+    cmp     x17, x7
+    b.eq    4f                      // -0.0
+    subs    x14, x14, #1
+    b.ne    3b
+    b       Lsel
+4:
+.endif
     add     x13, x11, x15, lsl #3
     mov     x14, x10
+.if \e == 0
     cbnz    x8, 1f
+.endif
     dup     v16.2d, x9
 .if \v >= 2
     mov     v17.16b, v16.16b
@@ -86,6 +145,7 @@
     mov     v30.16b, v16.16b
     mov     v31.16b, v16.16b
 .endif
+.if \e == 0
     b       2f
 1:
 .if \v == 1
@@ -106,7 +166,27 @@
     ldp     q28, q29, [x16, #192]
     ldp     q30, q31, [x16, #224]
 .endif
+.endif
 2:
+.if \e == 0
+.if \v == 1
+    ldr     q0, [x13]
+    fminnm  v16.2d, v16.2d, v0.2d
+.elseif \v == 2
+    ldp     q0, q1, [x13]
+    fminnm  v16.2d, v16.2d, v0.2d
+    fminnm  v17.2d, v17.2d, v1.2d
+.else
+    FAST4   0, 16, 17, 18, 19
+.endif
+.if \v >= 8
+    FAST4   64, 20, 21, 22, 23
+.endif
+.if \v >= 16
+    FAST4   128, 24, 25, 26, 27
+    FAST4   192, 28, 29, 30, 31
+.endif
+.else
 .if \v == 1
     ldr     q0, [x13]
     fcmge   v4.2d, v16.2d, v0.2d
@@ -118,14 +198,15 @@
     bit     v16.16b, v0.16b, v4.16b
     bit     v17.16b, v1.16b, v5.16b
 .else
-    QUAD    0, 16, 17, 18, 19
+    EXACT4  0, 16, 17, 18, 19
 .endif
 .if \v >= 8
-    QUAD    64, 20, 21, 22, 23
+    EXACT4  64, 20, 21, 22, 23
 .endif
 .if \v >= 16
-    QUAD    128, 24, 25, 26, 27
-    QUAD    192, 28, 29, 30, 31
+    EXACT4  128, 24, 25, 26, 27
+    EXACT4  192, 28, 29, 30, 31
+.endif
 .endif
     add     x13, x13, x6
     subs    x14, x14, #1
@@ -166,21 +247,33 @@ _nanmin_cols_f64:
     cmp     x7, x16
     csel    x7, x7, x16, hs         // x7 = rows per tile
     mov     x9, #0x7ff0000000000000 // +inf
-    mov     x8, #0                  // x8 = first row of the tile
-    mov     x11, x0                 // x11 = address of that row
+    mov     x2, #0                  // x2 = 1 when IOC has to be set again on return
+    mul     x16, x5, x3
+    cmp     x16, #FAST_MIN_ELEMENTS
+    b.lo    Lexact_all
+    mrs     x16, fpcr
+    tst     w16, #FPCR_NOT_ROUNDING
+    b.ne    Lexact_all              // flush-to-zero, default-NaN or anything else unusual
+    mrs     x16, fpsr
+    tbnz    w16, #IOC_BIT, Lstale
+Lclean:
+    mov     x4, #FAST
+    mov     x8, #0
+    mov     x11, x0
 
 Ltile:
     sub     x10, x5, x8
     cmp     x10, x7
-    csel    x10, x10, x7, lo        // x10 = rows in this tile
-    mov     x12, #0                 // x12 = columns done in this tile
+    csel    x10, x10, x7, lo
+    mov     x12, #0
     cmp     x3, #1
-    b.eq    Lcol1
+    b.eq    Lcol1_fast
 
-// Choose the next block: x15 = its first column, x12 moves past it.
+// Choose the next block: x15 = its first column, x17 its columns; x12 moves
+// past it.
 Lsel:
     subs    x16, x3, x12            // columns left
-    b.eq    Lnext_tile
+    b.eq    Lblocks_done
     cmp     x16, #32
     b.hs    Lwhole32
     // x17 = smallest of 2, 4, 8, 16, 32 that is >= the columns left
@@ -200,30 +293,55 @@ Lhalf:
     lsr     x17, x17, #1            // wider than the matrix: half, at the left
     mov     x15, x12
     add     x12, x12, x17
-Ldispatch:
-    cmp     x17, #16
-    b.eq    Lblock8
-    b.hi    Lblock16
-    cmp     x17, #4
-    b.eq    Lblock2
-    b.hi    Lblock4
-    b       Lblock1
+    b       Ldispatch
 Lwhole32:
     mov     x15, x12
     add     x12, x12, #32
-Lblock16:
-    BLOCK   16
-Lblock8:
-    BLOCK   8
-Lblock4:
-    BLOCK   4
-Lblock2:
-    BLOCK   2
-Lblock1:
-    BLOCK   1
+    mov     x17, #32
+Ldispatch:
+    cbnz    x4, Ldispatch_exact
+    cmp     x17, #16
+    b.eq    Lfast8
+    b.hi    Lfast16
+    cmp     x17, #4
+    b.eq    Lfast2
+    b.hi    Lfast4
+    b       Lfast1
+Ldispatch_exact:
+    cmp     x17, #16
+    b.eq    Lexact8
+    b.hi    Lexact16
+    cmp     x17, #4
+    b.eq    Lexact2
+    b.hi    Lexact4
+    b       Lexact1
+Lblocks_done:
+    cbnz    x4, Linf
+    b       Lnext_tile
 
-// One column: the low lane of v16.
-Lcol1:
+Lfast16:
+    BLOCK   16, 0
+Lfast8:
+    BLOCK   8, 0
+Lfast4:
+    BLOCK   4, 0
+Lfast2:
+    BLOCK   2, 0
+Lfast1:
+    BLOCK   1, 0
+Lexact16:
+    BLOCK   16, 1
+Lexact8:
+    BLOCK   8, 1
+Lexact4:
+    BLOCK   4, 1
+Lexact2:
+    BLOCK   2, 1
+Lexact1:
+    BLOCK   1, 1
+
+// One column, fast pass: the low lane of v16.
+Lcol1_fast:
     mov     x13, x11
     mov     x14, x10
     fmov    d16, x9
@@ -231,8 +349,7 @@ Lcol1:
     ldr     d16, [x1]
 2:
     ldr     d0, [x13]
-    fcmge   d4, d16, d0
-    bit     v16.8b, v0.8b, v4.8b
+    fminnm  d16, d16, d0
     add     x13, x13, x6
     subs    x14, x14, #1
     b.ne    2b
@@ -244,7 +361,115 @@ Lnext_tile:
     cmp     x8, x5
     b.lo    Ltile
 
-// Is any result +inf? The results are never NaN, so the largest says.
+// A signalling NaN went through `fminnm` (the only instruction of the fast
+// pass that raises IOC, and only for one): its column's minimum was lost, and
+// nothing in the results shows it. Start over, exactly.
+    mrs     x16, fpsr
+    tbnz    w16, #IOC_BIT, Lexact_all
+// Does any result need the exact pass: -0.0, +inf or NaN? The largest
+// result is +inf or NaN if any is (`fmax` gives NaN if either is NaN), and
+// -0.0 is looked for by its bits.
+    mov     x7, #0x8000000000000000 // x7 = -0.0 from here on
+    fmov    d1, x9
+    cmp     x3, #1
+    b.eq    Lcheck1
+    dup     v6.2d, x7
+    add     x17, x1, x3, lsl #3     // end of out
+    ldur    q0, [x17, #-16]
+    cmeq    v4.2d, v0.2d, v6.2d
+    mov     v5.16b, v4.16b
+    mov     v7.16b, v0.16b
+    mov     x13, x1
+    sub     x14, x17, #32
+1:
+    cmp     x13, x14
+    b.hi    2f
+    ldp     q2, q3, [x13], #32
+    fmax    v0.2d, v0.2d, v2.2d
+    fmax    v7.2d, v7.2d, v3.2d
+    cmeq    v2.2d, v2.2d, v6.2d
+    cmeq    v3.2d, v3.2d, v6.2d
+    orr     v4.16b, v4.16b, v2.16b
+    orr     v5.16b, v5.16b, v3.16b
+    b       1b
+2:
+    sub     x14, x17, #16
+    cmp     x13, x14
+    b.hi    3f
+    ldr     q2, [x13]
+    fmax    v0.2d, v0.2d, v2.2d
+    cmeq    v2.2d, v2.2d, v6.2d
+    orr     v4.16b, v4.16b, v2.16b
+3:
+    fmax    v0.2d, v0.2d, v7.2d
+    fmaxp   d0, v0.2d
+    fcmp    d0, d1
+    b.hs    Lexact                  // +inf, or unordered: NaN
+    orr     v4.16b, v4.16b, v5.16b
+    umaxv   s4, v4.4s
+    fmov    w16, s4
+    cbnz    w16, Lexact
+    b       Lret
+Lcheck1:
+    ldr     d0, [x1]
+    fcmp    d0, d1
+    b.hs    Lexact
+    fmov    x16, d0
+    cmp     x16, x7
+    b.eq    Lexact
+    b       Lret
+
+Lstale:
+    // The caller left IOC set. Clear it so the fast pass can use it, and set
+    // it again on return; on a small matrix that costs more than it saves.
+    mov     x17, #STALE_MIN_ELEMENTS
+    mul     x15, x5, x3
+    cmp     x15, x17
+    b.lo    Lexact_all
+    and     x16, x16, #~(1 << IOC_BIT)
+    msr     fpsr, x16
+    mov     x2, #1
+    b       Lclean
+
+// The exact pass over every block, without looking at out first.
+Lexact_all:
+    mov     x4, #EXACT_ALL
+    b       1f
+// The exact pass over the blocks with a result to redo.
+Lexact:
+    mov     x4, #EXACT_REDO
+1:
+    mov     x8, #0
+    mov     x10, x5
+    mov     x11, x0
+    mov     x12, #0
+    cmp     x3, #1
+    b.ne    Lsel
+    // One column: redo it if its result is +inf, NaN or -0.0, or always.
+    cmp     x4, #EXACT_ALL
+    b.eq    1f
+    ldr     d0, [x1]
+    fcmp    d0, d1
+    b.hs    1f
+    fmov    x16, d0
+    cmp     x16, x7
+    b.ne    Linf
+1:
+    mov     x13, x0
+    mov     x14, x5
+    fmov    d16, x9
+2:
+    ldr     d0, [x13]
+    fcmge   d4, d16, d0
+    bit     v16.8b, v0.8b, v4.8b
+    add     x13, x13, x6
+    subs    x14, x14, #1
+    b.ne    2b
+    str     d16, [x1]
+
+// After the exact pass: is any result +inf? Its results are never NaN, so
+// the largest says.
+Linf:
     cmp     x3, #1
     b.eq    Lmax1
     add     x17, x1, x3, lsl #3     // end of out
@@ -279,14 +504,12 @@ Lnext_tile:
     fmov    x16, d0
     cmp     x16, x9
     b.eq    Lfix
-    mov     x0, x3
-    ret
+    b       Lret
 Lmax1:
     ldr     x16, [x1]
     cmp     x16, x9
     b.eq    Lfix
-    mov     x0, x3
-    ret
+    b       Lret
 
 // Some column ended at +inf: give NaN to each such column with no number.
 Lfix:
@@ -310,6 +533,14 @@ Lfix:
     add     x12, x12, #1
     cmp     x12, x3
     b.lo    5b
+    b       Lret
+
+Lret:
+    cbz     x2, 8f
+    mrs     x16, fpsr
+    orr     x16, x16, #(1 << IOC_BIT)
+    msr     fpsr, x16
+8:
     mov     x0, x3
     ret
 

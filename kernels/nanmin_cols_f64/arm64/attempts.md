@@ -19,3 +19,19 @@ The naive C carries 32 columns at once, a row at a time, which keeps bottleneck'
 - **compare:** none (first version). `run` at a load average of 16 to 22: 2.76x [2.76 – 2.77] over the naive C over all three tables, 12.0x over NumPy. Default (37 columns) 3.25x, C-ordered 64 columns 2.30x, rolling windows of 64 columns 2.83x.
 - **Kept:** yes
 - **Notes:** rolling windows run at 0.086 ns per element, about 1.8 vectors a cycle: the two operations per vector on four vector pipes. 37 columns at 16,777,216 elements is 5.2x (the C reads the matrix twice); 64 columns C-ordered from 4,194,304 elements is only 1.43x (943 µs, where 37 columns takes 726 µs for the same bytes).
+
+## 3. A fast pass of `fminnm`, an exact pass for the columns it cannot answer
+
+- **Idea:** one `fminnm` per vector of two columns in place of `fcmge` and `bit`. It ignores a quiet NaN and gives bottleneck's value, so its bits, except for a -0.0 result (`fminnm` takes -0.0 as below +0.0 in either order, where bottleneck keeps the last zero; a +0.0 result is right), a +inf result (+inf or no number at all) and a NaN result (a signalling NaN). If the largest result is +inf or NaN, or one is -0.0, the blocks of columns holding such a result are run again exactly (attempt 2's loop over all the rows) and a column still at +inf is read for a number.
+- **check:** pass
+- **compare:** significantly faster, 1.241x [1.240 – 1.241], load average 26 to 31. Rolling windows 1.38x (1.49x from 256 elements), default 1.21x, C-ordered 64 columns 1.14x; 0.89x to 0.92x at 64 elements (one row).
+- **Kept:** no
+- **Notes:** wrong for a signalling NaN, which the judge never generates: a fuzz against bottleneck with signalling NaNs among the elements found 2,451 of 20,000 matrices wrong. `fminnm` of a signalling NaN is a quiet NaN, and the next `fminnm` of that quiet NaN with a number is the number, so the column's minimum so far is lost and the result is an ordinary number that no test of the results can catch.
+
+## 4. Attempt 3 with FPSR: a signalling NaN sends the matrix to the exact pass
+
+- **Idea:** `fminnm` raises the invalid-operation flag (FPSR.IOC) for a signalling NaN and for nothing else, so read FPSR after the fast pass and run the exact pass over everything if IOC is set, as `clip_f64` does. A flag the caller left set is cleared before and set again on return (from 4,096 elements; below that the exact pass runs). An unusual FPCR (flush-to-zero, default NaN) takes the exact pass. Under 256 elements of matrix the exact pass runs directly, without reading FPSR.
+- **check:** pass. The fuzz of attempt 3 (20,000 matrices of 1 to 79 columns, steps 1, `cols`, `cols + 3` and `2 cols + 1`, zeros of both signs, quiet and signalling NaNs of both signs, infinities): no difference from bottleneck.
+- **compare:** significantly faster, 1.213x [1.211 – 1.216], load average 6 to 18. Rolling windows 1.38x, default 1.15x, C-ordered 64 columns 1.13x. Under 256 elements (one or a few rows) the exact pass is 0.76x to 0.94x of attempt 2.
+- **Kept:** yes
+- **Notes:** the kernel now reads FPSR twice and may write it twice, as `clip_f64` does.
