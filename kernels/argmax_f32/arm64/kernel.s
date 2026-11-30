@@ -26,6 +26,13 @@
 //
 // A NaN makes m NaN. A scalar loop then finds the first NaN: inside the
 // offending block on the block path, in the whole input otherwise.
+//
+// Every second look is bounded. If another thread writes to the array during
+// the call, the element or NaN the first look found may be gone. A mask that
+// comes back empty then gives the last element it covers (`orr #1` after
+// `rbit`, which leaves a mask with a bit set unchanged), and a NaN scan that
+// reaches the end of the array hands the call to the scalar loop. Either
+// way the answer is an index inside the array, and nothing outside it is read.
 
 // v\d = lane-wise maximum of v\a and v\b (NaN if either is NaN).
 .macro MX d, a, b
@@ -279,6 +286,7 @@ Lupto64:
     shrn    v16.8b, v16.8h, #4
     fmov    x10, d16
     rbit    x10, x10
+    orr     x10, x10, #1                // an empty mask gives the last element
     clz     x10, x10
     add     x0, x11, x10, lsr #2
     ret
@@ -388,6 +396,7 @@ Lupto256:
     shrn    v16.8b, v16.8h, #4
     fmov    x10, d16
     rbit    x10, x10
+    orr     x10, x10, #1                // an empty mask gives the last element
     clz     x10, x10
     add     x0, x11, x10, lsr #2
     ret
@@ -395,17 +404,29 @@ Lupto256:
 // ---- A NaN is present ------------------------------------------------------
 Lnan_small:
     mov     x8, x0
-    mov     x9, x0
-// x8 = start of the array, x9 = where to start looking. A NaN is known to be
-// at or after x9, so the loop needs no bound.
+    mov     x10, x0
+// x8 = start of the array, x10 = where to start looking, x9 = end of the
+// array. The first look saw a NaN at or after x10, but another thread may
+// have overwritten it since, so the loop stops at the end all the same.
 Lnan_scan:
-    ldr     s0, [x9], #4
+    cmp     x10, x9
+    b.hs    Lredo
+    ldr     s0, [x10], #4
     fcmp    s0, s0
     b.vc    Lnan_scan
-    sub     x0, x9, x8
+    sub     x0, x10, x8
     sub     x0, x0, #4
     lsr     x0, x0, #2
     ret
+
+// ---- The array changed during the call -------------------------------------
+// A second look at the data did not find what the first one saw, so another
+// thread wrote to the array in between. Any index inside the array is then a
+// defensible answer. One pass of the scalar loop gives one, and it reads
+// nothing outside the array whatever is written meanwhile.
+Lredo:
+    mov     x0, x8
+    b       Lscalar
 
 // ---- 64 < n <= 128, and n > 256 --------------------------------------------
 // x8  start of the array          x0  current block
@@ -462,7 +483,7 @@ Lblock:
     b       Lblock
 
 Lnan_block:
-    mov     x9, x0                      // the NaN is inside this block
+    mov     x10, x0                     // the NaN is inside this block
     b       Lnan_scan
 
 Lfinish:
@@ -478,6 +499,7 @@ Lfinish:
     LOAD_WEIGHTS
     MASK64
     rbit    x10, x10
+    orr     x10, x10, #1                // an empty mask gives the last element
     clz     x10, x10                    // position inside the block
     sub     x0, x5, x8
     add     x0, x10, x0, lsr #2
