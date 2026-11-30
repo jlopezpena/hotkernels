@@ -41,6 +41,9 @@
 #include <stdint.h>
 #include <string.h>
 #include <numpy/arrayobject.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 /* The most dimensions an expression may have here. More are declined. */
 #define MOST_DIMENSIONS 8
@@ -1957,6 +1960,64 @@ sum_rows(double *to, const char *pa, const char *pb, npy_intp rows, int width, n
     }
 }
 
+#if defined(__aarch64__)
+/* The sums of `rows` rows of `width` elements, as `sum_rows` gives them, for rows whose elements are adjacent
+ * (`ea` and `eb` are one element), at any distance between rows. NEON on ARM64: two rows at a time, one in each lane
+ * of a vector of two. The rows are loaded as they lie, and `trn1` and `trn2` turn two of them into columns, the k-th
+ * elements of both rows in one vector; each lane then adds its row from 0.0, from left to right, one rounded addition
+ * at a time, as `sum_rows` does, so the bits are the same. A product is a rounded multiplication before its addition.
+ * clang compiles `sum_rows` to scalar code, since its strides are not constants. A last row of an odd count is
+ * `sum_rows`'s. */
+static inline __attribute__((always_inline)) void
+sum_adjacent_rows(double *to, const char *pa, const char *pb, npy_intp rows, int width, npy_intp sa, npy_intp sb)
+{
+    npy_intp row = 0;
+    for (; row + 2 <= rows; row += 2) {
+        const double *a0 = (const double *)pa, *a1 = (const double *)(pa + sa);
+        /* With no second operand these are never read; they are the first's, so no offset is added to NULL. */
+        const double *b0 = pb != NULL ? (const double *)pb : a0, *b1 = pb != NULL ? (const double *)(pb + sb) : a1;
+        float64x2_t total = vdupq_n_f64(0.0);
+        for (int each = 0; each < width; each += 2) {
+            float64x2_t first, second = vdupq_n_f64(0.0);
+            int pair = each + 1 < width;
+            if (pair) {
+                float64x2_t x0 = vld1q_f64(a0 + each), x1 = vld1q_f64(a1 + each);
+                first = vtrn1q_f64(x0, x1);
+                second = vtrn2q_f64(x0, x1);
+                if (pb != NULL) {
+                    float64x2_t y0 = vld1q_f64(b0 + each), y1 = vld1q_f64(b1 + each);
+                    first = vmulq_f64(first, vtrn1q_f64(y0, y1));
+                    second = vmulq_f64(second, vtrn2q_f64(y0, y1));
+                }
+            } else {
+                first = vcombine_f64(vld1_f64(a0 + each), vld1_f64(a1 + each));
+                if (pb != NULL) {
+                    first = vmulq_f64(first, vcombine_f64(vld1_f64(b0 + each), vld1_f64(b1 + each)));
+                }
+            }
+            total = vaddq_f64(total, first);
+            if (pair) {
+                total = vaddq_f64(total, second);
+            }
+        }
+        vst1q_f64(to + row, total);
+        pa += 2 * sa;
+        if (pb != NULL) {
+            pb += 2 * sb;
+        }
+    }
+    if (row < rows) {
+        sum_rows(to + row, pa, pb, 1, width, sa, sb, sizeof(double), sizeof(double));
+    }
+}
+#endif
+
+/* The shortest row of one array, not a product, that the NEON loop adds. clang's scalar loop for rows of two and three
+ * elements is quicker on the M1 Pro (1.1 µs against 1.5 µs for 4,096 rows of two, 1.5 µs against 1.6 µs for rows of
+ * three); for rows of four it is 1.1 times slower, and 2.6 to 3 times from five. A product is the NEON loop's from
+ * two, 1.2 to 1.6 times the scalar loop. */
+#define SHORTEST_PLAIN_NEON_ROW 4
+
 /* `row_sums(out, first, second, count)`: the sum along the last axis of `first`, or of `first * second` element by
  * element, into `out`, with no array of products; and each sum divided by `count` after, unless it is 0. A mean is
  * NumPy's sum divided by the count, by `np.true_divide`. `first` and `second` are float64 arrays of one shape, of two to
@@ -1998,8 +2059,27 @@ fused_row_sums(PyObject *module, PyObject *const *args, Py_ssize_t count)
     const char *pa = PyArray_BYTES(first), *pb = second != NULL ? PyArray_BYTES(second) : NULL;
     double *to = (double *)PyArray_BYTES(out);
     npy_intp rows = shape[along], position[MOST_DIMENSIONS] = {0};
+#if defined(__aarch64__)
+    /* The NEON loop, where each row's elements are adjacent in both operands and the row is long enough. */
+    int adjacent = width >= (pb == NULL ? SHORTEST_PLAIN_NEON_ROW : 2) && sa[last] == sizeof(double)
+                   && (pb == NULL || sb[last] == sizeof(double));
+#else
+    int adjacent = 0;
+#endif
     feclearexcept(FE_ALL_EXCEPT);
     for (;;) {
+#if defined(__aarch64__)
+        if (adjacent) {
+            switch (width) {
+            case 2: sum_adjacent_rows(to, pa, pb, rows, 2, sa[along], sb[along]); break;
+            case 3: sum_adjacent_rows(to, pa, pb, rows, 3, sa[along], sb[along]); break;
+            case 4: sum_adjacent_rows(to, pa, pb, rows, 4, sa[along], sb[along]); break;
+            case 5: sum_adjacent_rows(to, pa, pb, rows, 5, sa[along], sb[along]); break;
+            case 6: sum_adjacent_rows(to, pa, pb, rows, 6, sa[along], sb[along]); break;
+            default: sum_adjacent_rows(to, pa, pb, rows, 7, sa[along], sb[along]); break;
+            }
+        } else
+#endif
         switch (width) {
         case 1: sum_rows(to, pa, pb, rows, 1, sa[along], sb[along], sa[last], sb[last]); break;
         case 2: sum_rows(to, pa, pb, rows, 2, sa[along], sb[along], sa[last], sb[last]); break;
