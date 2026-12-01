@@ -237,12 +237,12 @@ const STATEMENTS = [
         checks: (c) => common(c, { layout: NONZERO_LAYOUT, given: ["no arguments reach the method", MASK_CLEAN] }) },
     ],
   },
-  { // hook_function.c call_where, try_where; int64 moves through the float64 kernel as bit patterns.
+  { // hook_function.c call_where, try_where, where_scalar_for; int64 moves through the float64 kernel as bit patterns.
     family: MASKS, code: "np.where(mask, a, b)", array: "a",
-    types: [T("float64", kernel("where_f64")), T("int64", kernel("where_f64", "as bit patterns")), OTHER],
-    typeText: "a and b are both float64 or both int64",
+    types: [T("float64", kernel("where_f64")), T("int64", kernel("where_f64", "as bit patterns")), T("float32", kernel("where_f32")), OTHER],
+    typeText: "a and b are both float64, both int64 or both float32",
     path: [
-      { hook: "function", skips: true, checks: (c) => common(c, { layout: "mask, a and b are contiguous and of one shape, of any number of dimensions", given: ["mask is a plain boolean ndarray; for float64 one of a and b may be a single number instead", MASK_CLEAN] }) },
+      { hook: "function", skips: true, checks: (c) => common(c, { layout: "mask, a and b are contiguous and of one shape, of any number of dimensions", given: ["mask is a plain boolean ndarray; one of a and b may be a single number instead that keeps the result's type: a Python float or int (for int64 one that fits it, for float32 one that does not overflow it), or a NumPy scalar of the array's own type", MASK_CLEAN] }) },
     ],
   },
   { // hook_method.c method_any and hk_try_any_rows; np.any(m, axis=1) has a function hook of its own.

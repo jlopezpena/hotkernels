@@ -76,7 +76,7 @@ Importing the package changes nothing; only `install()` does. Calling it twice w
 `print(hotkernels.report())` after your code has run:
 
 ```text
-hotkernels 0.3.1: installed, 47 of 49 kernels (NumPy 2.5.5)
+hotkernels 0.3.1: installed, 48 of 50 kernels (NumPy 2.5.5)
 
 NumPy call         Elements Kernel    Result            Kernel calls  Left to NumPy
 np.argmax          float32  assembly  exact                        0              0
@@ -113,7 +113,7 @@ A kernel takes a call only when the array is a plain, contiguous `ndarray` of th
 | `np.putmask(x, mask, v)`, `np.copyto(x, v, where=mask)` | float32, float64, int32, int64 | `v` is a value it takes for the array's type (see [Things worth knowing](#things-worth-knowing)), and `x` and `mask` are the same size (`np.putmask`) or the same shape (`np.copyto`, with no `casting`), of any shape |
 | `np.nonzero(mask)`, `mask.nonzero()`, `np.where(mask)` | bool | One-dimensional; `np.where` with nothing but the mask |
 | `np.nonzero(m)`, `m.nonzero()`, `np.where(m)`, and `np.argwhere(m)`, which calls `np.nonzero` | bool | `m` is two-dimensional and in C order, of any shape, empty ones included. Other layouts and three or more dimensions stay with NumPy |
-| `np.where(mask, a, b)` | float64, int64 | `mask` is a boolean array and `a` and `b` are arrays of its exact shape and one element type, of any number of dimensions; or, for float64, one of `a` and `b` is such an array and the other a single number: a Python float, a Python int up to 2^53, or an `np.float64`. Shapes that would broadcast, and mixed element types, stay with NumPy |
+| `np.where(mask, a, b)` | float64, int64, float32 | `mask` is a boolean array and `a` and `b` are arrays of its exact shape and one element type, of any number of dimensions; or one of `a` and `b` is such an array and the other a single number that leaves the result of the array's type: beside float64 a Python float, a Python int up to 2^53, or an `np.float64`; beside int64 a Python int that fits int64 (`np.where(c, codes, -1)`) or an `np.int64`; beside float32 a Python float (`np.where(c, x, 0.0)`), a Python int up to 2^24, or an `np.float32`. Shapes that would broadcast, mixed element types, and a number that would change the result's type (a float beside int64, an `np.float64` beside float32) stay with NumPy, and so does a float that NumPy would turn into an infinity or a float32 denormal on the way to float32 |
 | `np.cumsum(x)`, `x.cumsum()`, `np.cumsum(x, out=o)`, `x.cumsum(out=o)` | int64, bool; float32 and float64 with `inexact=True` | No `axis` or `dtype`. `out` left out, or a writable, contiguous, one-dimensional array of the result's type (int64 for a mask) and of `x`'s element count that does not overlap `x`; for int64 also `x` itself (`np.cumsum(x, out=x)`): see below |
 | `x.astype(np.float32)` | uint8 | Other arguments at their defaults |
 | `np.round(x, decimals)`, `np.around(x, decimals)`, `x.round(decimals)` | float64, on arrays of up to 4,096 elements, and on one number: an `np.float64`, a zero-dimensional float64 array or a Python float | `decimals` left out or a Python int from 0 to 15; no `out`. Values whose rounding overflows, and signalling NaNs, go to NumPy, which warns: see below |
@@ -197,7 +197,7 @@ From a clone of the repository:
 
 ```bash
 uv run delivery demo          # run examples/workload.py with and without hotkernels, and compare
-uv run delivery check         # 436,501 calls, NumPy's and bottleneck's, both ways; results, errors and warnings must agree
+uv run delivery check         # 439,849 calls, NumPy's and bottleneck's, both ways; results, errors and warnings must agree
 uv run delivery time          # time each statement from Python on your machine
 uv run delivery numpy-tests   # NumPy's own test suite, both ways; a minute or two
 ```
