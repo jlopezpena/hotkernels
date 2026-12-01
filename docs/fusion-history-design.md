@@ -1,6 +1,6 @@
 # The lazy layer over time: fused runs on the nightly chart
 
-This is a proposal for review. It extends [workloads-history-design.md](workloads-history-design.md). The nightly run times the workloads on plain NumPy and after `hotkernels.install()`, and the site's [Over time](https://sofeikov.github.io/hotkernels/report/history/) page draws the speedup night by night. The lazy layer of [prototypes/lazy/](../prototypes/lazy/README.md) has a third way to run the same programs: deferred and fused ([lazy-fusion-design.md](lazy-fusion-design.md)). Nothing times it after each change, so nothing shows whether a change to the layer or to the package made it faster or slower.
+This is the design of a change built in the same pull request. It extends [workloads-history-design.md](workloads-history-design.md). The nightly run times the workloads on plain NumPy and after `hotkernels.install()`, and the site's [Over time](https://sofeikov.github.io/hotkernels/report/history/) page draws the speedup night by night. The lazy layer of [prototypes/lazy/](../prototypes/lazy/README.md) has a third way to run the same programs: deferred and fused ([lazy-fusion-design.md](lazy-fusion-design.md)). Nothing times it after each change, so nothing shows whether a change to the layer or to the package made it faster or slower.
 
 ## Summary
 
@@ -31,10 +31,11 @@ Today a program whose lazy or fused results differ from the eager program stops 
 
 | Field | Is |
 |---|---|
-| `size` | `large`, the corpus's size the programs ran at |
+| `sizes` | `["large"]`, the corpus's size the programs ran at, under the name the workloads' files use |
 | `runs` | The rounds each time is the quickest of |
 | `core` | Whether the layer's C core was built, `array.core_in_use()` |
 | `fused_kernels` | The number of fused kernels in the library |
+| `libraries` | The version of each library a program needs, by the name it is imported by, as `requires` names them |
 
 One row per program:
 
@@ -45,7 +46,7 @@ One row per program:
 | `identical` | Whether the lazy and fused results were the eager program's, bit for bit |
 | `numpy_ns`, `installed_ns`, `lazy_ns`, `fused_ns` | The quickest run each way, in nanoseconds; 0 if not timed |
 | `fused_building_ns`, `fused_planning_ns` | Of the fused time, the part outside the computing functions and the planning |
-| `kernel_nodes`, `at_once` | Nodes a fused kernel computed, and calls made at once, from the run that is not timed |
+| `kernel_nodes`, `at_once` | Nodes computed inside a fused kernel's call, and calls made at once, from the run that is not timed |
 
 The other columns of `fusion_time`'s tables are left out. They explain one run, and the tool prints them.
 
@@ -77,7 +78,7 @@ The corpus chart marks each first-parent merge to `main` between the commits of 
 
 The [Over time](https://sofeikov.github.io/hotkernels/report/history/) page changes as follows:
 
-1. **The workloads' headline** gets a fused line per machine, dashed, in the machine's colour. The night's table gets a fused column and a "fused vs installed" column. The charts per workload get a fused line at size M.
+1. **The workloads' headline** gets a fused line per machine, dashed, in the machine's colour. Each fused dot sits on the workloads run that the fusion run followed: same machine, same commit, started at most three hours later. The night's table gets a fused time and a fused speedup at size M. The charts per workload get a fused line at size M.
 2. **A new section, "The lazy layer"**, under the workloads' charts: the corpus headline, with the installed and the fused geometric means per machine against NumPy, and the merges to the layer marked. Choosing a dot fills a table of that night's programs: the four times, fused against NumPy and against installed, and whether the results were identical. Under it, one small chart per program.
 3. **What a run is** says that the fusion corpus is timed after the workloads, and links to `prototypes/lazy/README.md`.
 
@@ -102,18 +103,12 @@ The [Over time](https://sofeikov.github.io/hotkernels/report/history/) page chan
 |---|---|
 | `docs/workloads-history-design.md` | A link here |
 | `prototypes/lazy/README.md` | `--history` under "Fusion"; a link to the page |
-| `README.md` | The nightly paragraph says that the fusion corpus is timed too |
+| `README.md` | The nightly paragraph says that the fusion corpus is timed too; `delivery history --fusion`; a link here |
 | `docsite/pages/report/history.md` | The new section and the fused line, in "How to read it" and "What a run is" |
 | `docsite/pages/report/fusion-results.md` | A link to the page |
+| `docsite/pages/index.md`, `docsite/pages/report/index.md` | The page's summary names the fusion corpus |
 
 No release note: nothing under `hotkernels/` changes.
-
-## Order of work
-
-1. This document, reviewed.
-2. `fusion_time --history`, the run's file, and `delivery history --fusion`. One run recorded by hand and pushed to `perf-history`.
-3. `nightly.yml`: the build and the fusion step.
-4. The page and the widget.
 
 ## Exit criterion
 
